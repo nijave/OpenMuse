@@ -159,6 +159,7 @@ from .decode import (
     select_eeg_channels,
     select_optics_channels,
 )
+from .adapter import resolve_adapter
 from .muse import MuseS
 from .status import StatusWriter, status_path_for_device
 from .utils import configure_lsl_api_cfg, get_utc_timestamp
@@ -393,6 +394,7 @@ async def _stream_async(
     sensors: Optional[List[str]] = None,
     streams: Optional[Dict[str, SensorStream]] = None,
     status: Optional[StatusWriter] = None,
+    adapter: Optional[str] = None,
 ):
     """Asynchronous context for BLE connection and LSL streaming.
 
@@ -408,6 +410,10 @@ async def _stream_async(
     status : Optional[StatusWriter]
         Optional status-file writer; updated on state transitions and
         periodically while streaming. No effect when None.
+    adapter : Optional[str]
+        BlueZ adapter selection (see OpenMuse.adapter): comma-separated
+        MACs and/or hciN names, resolved at each call. None or empty uses
+        the BlueZ default adapter.
 
     Raises
     ------
@@ -589,7 +595,14 @@ async def _stream_async(
         status.update(state="connecting", connected=False)
         status.write()
 
-    async with bleak.BleakClient(address, timeout=15.0) as client:
+    client_kwargs = {}
+    adapter_name = await resolve_adapter(adapter)
+    if adapter_name is not None:
+        if verbose:
+            print(f"Using Bluetooth adapter {adapter_name}")
+        client_kwargs["bluez"] = {"adapter": adapter_name}
+
+    async with bleak.BleakClient(address, timeout=15.0, **client_kwargs) as client:
         if verbose:
             print(f"Connected. Device: {client.name}")
             print(f"Streaming sensors: {', '.join(sensors)}")
@@ -681,6 +694,7 @@ async def _stream_async_with_reconnect(
     reconnect_attempts: int = 5,
     reconnect_delay: float = 3.0,
     status: Optional[StatusWriter] = None,
+    adapter: Optional[str] = None,
 ):
     """Run _stream_async once, or retry across BLE link losses if enabled.
 
@@ -717,6 +731,7 @@ async def _stream_async_with_reconnect(
                 clock_model,
                 sensors,
                 status=status,
+                adapter=adapter,
             )
             if status is not None:
                 status.update(state="stopped", connected=False)
@@ -758,6 +773,7 @@ async def _stream_async_with_reconnect(
                 sensors,
                 streams=streams,
                 status=status,
+                adapter=adapter,
             )
             # Clean end: duration elapsed (or caller cancelled). Never retry.
             if status is not None:
@@ -819,6 +835,7 @@ def stream(
     reconnect_delay: float = 3.0,
     status_file: Optional[str] = None,
     status_interval: float = 5.0,
+    adapter: Optional[str] = None,
 ) -> None:
     """
     Stream decoded EEG and accelerometer/gyroscope data over LSL.
@@ -834,6 +851,10 @@ def stream(
     sensors : Optional[List[str]]
         List of sensor types to stream. If None, streams all sensors (EEG, ACCGYRO, OPTICS, BATTERY).
         Valid values: \"EEG\", \"ACCGYRO\", \"OPTICS\", \"BATTERY\".
+    adapter : Optional[str]
+        Linux/BlueZ only: comma-separated controller MACs and/or hciN names;
+        the first one present is used (see OpenMuse.adapter). None or empty
+        uses the BlueZ default adapter.
     """
     configure_lsl_api_cfg()
 
@@ -914,6 +935,7 @@ def stream(
                     reconnect_attempts=reconnect_attempts,
                     reconnect_delay=reconnect_delay,
                     status=status_writer,
+                    adapter=adapter,
                 )
             )
 
