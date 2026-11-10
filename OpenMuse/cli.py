@@ -171,12 +171,28 @@ def main(argv=None):
         help="Minimum seconds between periodic status file updates while running "
         "(default: 5.0). State transitions are always written immediately.",
     )
+    p_stream.add_argument(
+        "--adapter",
+        default=None,
+        metavar="MAC|hciN[,...]",
+        help="Linux/BlueZ only: Bluetooth adapter to connect through, as a "
+        "controller MAC or hciN name. Pass a comma-separated list to accept "
+        "several adapters; the first one present wins. Resolved at every "
+        "connect attempt. Default: the BlueZ default adapter.",
+    )
 
     def handle_stream(ns):
         from .stream import stream
 
         if ns.duration is not None and ns.duration <= 0:
             parser.error("--duration must be positive when provided")
+        if ns.adapter:
+            from .adapter import parse_adapter_spec
+
+            try:
+                parse_adapter_spec(ns.adapter)
+            except ValueError as e:
+                parser.error(f"--adapter: {e}")
         warn_if_unknown_preset(ns.preset)
         stream(
             address=ns.address,
@@ -191,6 +207,7 @@ def main(argv=None):
             reconnect_delay=ns.reconnect_delay,
             status_file=ns.status_file,
             status_interval=ns.status_interval,
+            adapter=ns.adapter,
         )
         return 0
 

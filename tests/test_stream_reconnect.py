@@ -48,6 +48,7 @@ class ScriptedStream:
         self.clock = clock
         self.script = list(script)
         self.calls = []  # (duration, streams) per invocation
+        self.adapters = []  # adapter argument per invocation
 
     async def __call__(
         self,
@@ -60,8 +61,10 @@ class ScriptedStream:
         sensors=None,
         streams=None,
         status=None,
+        adapter=None,
     ):
         self.calls.append((duration, streams))
+        self.adapters.append(adapter)
         step = self.script.pop(0)
         if isinstance(step, tuple):
             self.clock.advance(step[0])
@@ -132,6 +135,13 @@ class ReconnectWrapperTests(unittest.TestCase):
         run_wrapper(fake, auto_reconnect=True, reconnect_attempts=5)
         self.assertIsNotNone(fake.streams_passed[0])
         self.assertIs(fake.streams_passed[0], fake.streams_passed[1])
+
+    def test_adapter_passed_to_every_attempt(self):
+        # The spec, not a resolved name, goes to each attempt so that an
+        # adapter plugged in later is found by the next attempt.
+        _, fake = self._make(["disconnected", "completed"])
+        run_wrapper(fake, auto_reconnect=True, adapter="18:69:45:76:F6:7C")
+        self.assertEqual(fake.adapters, ["18:69:45:76:F6:7C"] * 2)
 
     def test_gives_up_after_attempts_exhausted(self):
         _, fake = self._make(["disconnected"] * 5)
