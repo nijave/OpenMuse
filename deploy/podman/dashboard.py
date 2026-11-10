@@ -102,6 +102,9 @@ class Config:
         self.reconnect_delay = int(env.get("MUSE_RECONNECT_DELAY", "10"))
         self.reconnect_attempts = int(env.get("MUSE_RECONNECT_ATTEMPTS", "1000000"))
         self.extra_args = shlex.split(env.get("MUSE_EXTRA_ARGS", ""))
+        # Bluetooth adapter(s) for `OpenMuse stream --adapter`: comma-separated
+        # controller MACs and/or hciN names; empty means the BlueZ default.
+        self.adapter = env.get("MUSE_ADAPTER", "").strip()
         # Compress finished record files with this tool (""/"none" disables).
         compress = env.get("MUSE_COMPRESS", "zstd").strip()
         self.compress = compress.lower() if compress.lower() not in ("", "none") \
@@ -111,10 +114,12 @@ class Config:
         self.mqtt = MqttSettings(env)
 
     def command(self, record_file: Path) -> list[str]:
+        adapter = ["--adapter", self.adapter] if self.adapter else []
         return [
             "OpenMuse", "stream",
             "--address", self.address,
             "--preset", self.preset,
+            *adapter,
             "--auto-reconnect",
             "--reconnect-attempts", str(self.reconnect_attempts),
             "--reconnect-delay", str(self.reconnect_delay),

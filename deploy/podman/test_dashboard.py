@@ -447,6 +447,16 @@ class RotationParsingTests(unittest.TestCase):
                          "/data/status.json")
         self.assertEqual(cmd[cmd.index("--reconnect-delay") + 1], "10")
         self.assertEqual(cmd[-2:], ["--preset-extra", "foo"])
+        self.assertNotIn("--adapter", cmd)
+
+    def test_command_adapter(self):
+        config = dashboard.Config({
+            "MUSE_ADDRESS": "00:55:DA:00:00:00",
+            "MUSE_ADAPTER": " 18:69:45:76:F6:7C,58:D8:12:0C:77:B6 ",
+        })
+        cmd = config.command(Path("/data/muse_x.txt"))
+        self.assertEqual(cmd[cmd.index("--adapter") + 1],
+                         "18:69:45:76:F6:7C,58:D8:12:0C:77:B6")
 
 
 class ConfigMQTTTests(unittest.TestCase):

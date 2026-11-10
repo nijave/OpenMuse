@@ -47,6 +47,7 @@ supervisor that:
 |---|---|---|
 | `MUSE_ADDRESS` | required | headband MAC address |
 | `MUSE_PRESET` | `p1035` | preset passed to `OpenMuse stream` |
+| `MUSE_ADAPTER` | empty | Bluetooth adapter(s) for `--adapter`: comma-separated controller MACs and/or `hciN` names, first present wins; empty uses the BlueZ default. A missing adapter counts as a failed connect attempt and is retried |
 | `MUSE_DATA_DIR` | `/data` | record files and `status.json` |
 | `MUSE_DASHBOARD_PORT` | `8088` | dashboard HTTP port |
 | `MUSE_DASHBOARD_BIND` | `0.0.0.0` | dashboard bind address |
