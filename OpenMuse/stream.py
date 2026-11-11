@@ -160,6 +160,7 @@ from .decode import (
     select_optics_channels,
 )
 from .adapter import resolve_adapter
+from .battery import BatteryEstimator, battery_status_fields
 from .muse import MuseS
 from .status import StatusWriter, status_path_for_device
 from .utils import configure_lsl_api_cfg, get_utc_timestamp
@@ -437,6 +438,9 @@ async def _stream_async(
     start_time = 0.0
     last_data_time = 0.0  # Track when data was last received
     data_timeout_warned = False  # Only warn once per timeout period
+    # Smoothed battery voltage for the time-left estimate; a new connection
+    # starts a fresh window (the headband may have been on the charger).
+    battery_estimator = BatteryEstimator()
 
     def _queue_samples(sensor_type: str, data_array: np.ndarray, lsl_now: float):
         """
@@ -485,16 +489,15 @@ async def _stream_async(
         # Add to buffer
         stream.buffer.append((lsl_timestamps, samples))
 
-        # Capture the latest battery values for the status file
-        # (column 0 of the BATTERY stream is the percent, the
-        # TIME_TO_EMPTY_S column the estimated time to empty).
+        # Capture the latest battery values (percent, gauge time to empty,
+        # voltage, current) and the voltage-based time-left estimate for the
+        # status file; see OpenMuse.battery.
         if sensor_type == "BATTERY" and status is not None:
-            idx_percent = BATTERY_CHANNELS.index("BATTERY_PERCENT")
-            idx_tte = BATTERY_CHANNELS.index("TIME_TO_EMPTY_S")
-            if samples.shape[1] > max(idx_percent, idx_tte):
+            if samples.shape[1] == len(BATTERY_CHANNELS):
                 status.update(
-                    battery_percent=float(samples[-1, idx_percent]),
-                    battery_time_to_empty_s=float(samples[-1, idx_tte]),
+                    **battery_status_fields(
+                        battery_estimator, samples, time.monotonic()
+                    )
                 )
 
     def _flush_buffer():
@@ -592,7 +595,10 @@ async def _stream_async(
         print(f"Connecting to {address}...")
 
     if status is not None:
-        status.update(state="connecting", connected=False)
+        # The last estimate may predate a charge; report none until new
+        # battery records arrive on this connection.
+        status.update(state="connecting", connected=False,
+                      battery_time_remaining_h=None)
         status.write()
 
     client_kwargs = {}
@@ -649,6 +655,9 @@ async def _stream_async(
                     status.update(last_data_age_s=data_gap)
                     if data_gap > _DATA_GAP_SECONDS:
                         state = "stalled"
+                        # The headband sends nothing while it charges, so a
+                        # stall may be a charge: drop the time-left estimate.
+                        status.update(battery_time_remaining_h=None)
                     else:
                         state = "streaming"
                 else:

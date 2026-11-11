@@ -26,6 +26,9 @@ EXPECTED_KEYS = {
     "firmware",
     "battery_percent",
     "battery_time_to_empty_s",
+    "battery_voltage_mv",
+    "battery_current_ma",
+    "battery_time_remaining_h",
     "samples",
     "last_data_age_s",
     "connected_since",
@@ -120,6 +123,9 @@ class StatusWriterTests(unittest.TestCase):
             self.assertIsNone(data["firmware"])
             self.assertIsNone(data["battery_percent"])
             self.assertIsNone(data["battery_time_to_empty_s"])
+            self.assertIsNone(data["battery_voltage_mv"])
+            self.assertIsNone(data["battery_current_ma"])
+            self.assertIsNone(data["battery_time_remaining_h"])
             self.assertIsNone(data["last_data_age_s"])
             self.assertIsNone(data["connected_since"])
             self.assertIsNone(data["last_error"])
