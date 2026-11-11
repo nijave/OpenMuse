@@ -128,6 +128,9 @@ When `--status-file` is given, `OpenMuse stream` continuously writes a JSON file
   "firmware": "10.92.0",
   "battery_percent": 87.5,
   "battery_time_to_empty_s": 12600.0,
+  "battery_voltage_mv": 3818.0,
+  "battery_current_ma": -11.6,
+  "battery_time_remaining_h": 8.79,
   "samples": {"EEG": 256000, "ACCGYRO": 52000, "OPTICS": 64000, "BATTERY": 1000, "DRL": 32000},
   "last_data_age_s": 0.1,
   "connected_since": 1762449900.0,
@@ -141,6 +144,8 @@ When `--status-file` is given, `OpenMuse stream` continuously writes a JSON file
 ```
 
 `state` is one of `connecting` (trying to connect), `streaming` (connected and receiving data), `stalled` (connected but no data for more than 5 s), `reconnecting` (connection lost, retrying), `stopped` (clean exit after the duration elapsed or Ctrl+C), or `failed` (reconnect gave up, or an error ended the stream). Every field is always present; unknown values (e.g. battery before the first BATTERY packet) are `null`.
+
+The battery fields come from the headband's status record. `battery_percent` and `battery_time_to_empty_s` are the headband's own fuel-gauge figures, which count down too fast (on one test unit the gauge read 1 % with more than 4 hours of streaming left, and the time to empty ran about 1.43x faster than the real run-down); `battery_time_to_empty_s` is kept as raw data only. `battery_voltage_mv` and `battery_current_ma` are the latest cell voltage and current (negative while discharging). `battery_time_remaining_h` is a rough estimate of the hours left, from the median voltage over the last 5 minutes and a voltage curve measured on a single discharge of one headband (see `OpenMuse/battery.py`); it is `null` before the first reading, while the link is stalled or reconnecting (the headband sends no data while it charges), and when the record shows charging.
 
 ### Visualize Live Streams
 

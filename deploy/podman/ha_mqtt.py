@@ -45,8 +45,13 @@ ATTRIBUTES = ["samples", "record_file", "firmware", "device_name",
 #     "Connected/Disconnected" wording.
 #   * battery: `sensor` + `device_class: battery` -- HA supplies the battery
 #     icon and charging state styling; unit % + state_class measurement.
-#   * durations: `sensor` + `device_class: duration` with unit "s" -- HA
-#     converts to a human form ("2h 0m") automatically.
+#   * durations: `sensor` + `device_class: duration` -- HA converts to a
+#     human form ("2h 0m") automatically. The voltage-based time remaining
+#     uses unit "h" (it is a rough estimate in hours).
+#   * battery voltage / current: `sensor` + `device_class: voltage` (mV) /
+#     `current` (mA), state_class measurement. The voltage is the useful
+#     charge indicator (the percentage counts down too fast); current is
+#     diagnostic.
 #   * EEG samples: plain `sensor` with `total_increasing` -- a monotone
 #     counter since process start; no device class fits.
 #   * recording size: `sensor` + `device_class: data_size`, unit B -- HA
@@ -84,12 +89,40 @@ ENTITIES: list[dict] = [
     },
     {
         "component": "sensor",
-        "suffix": "battery_time_to_empty",
-        "name": "Battery time to empty",
+        "suffix": "battery_voltage",
+        "name": "Battery voltage",
+        "device_class": "voltage",
+        "unit": "mV",
+        "state_class": "measurement",
+        "suggested_display_precision": 0,
+        "template_key": "battery_voltage_mv",
+        "value_template": "{{ value_json.battery_voltage_mv "
+                          "| default('unknown') }}",
+    },
+    {
+        "component": "sensor",
+        "suffix": "battery_current",
+        "name": "Battery current",
+        "device_class": "current",
+        "unit": "mA",
+        "state_class": "measurement",
+        "suggested_display_precision": 1,
+        "entity_category": "diagnostic",
+        "template_key": "battery_current_ma",
+        "value_template": "{{ value_json.battery_current_ma "
+                          "| default('unknown') }}",
+    },
+    {
+        "component": "sensor",
+        # Rough estimate from the smoothed voltage (OpenMuse/battery.py);
+        # unknown while charging or stalled.
+        "suffix": "battery_time_remaining",
+        "name": "Battery time remaining",
         "device_class": "duration",
-        "unit": "s",
-        "template_key": "battery_time_to_empty_s",
-        "value_template": "{{ value_json.battery_time_to_empty_s "
+        "unit": "h",
+        "suggested_display_precision": 1,
+        "template_key": "battery_time_remaining_h",
+        "value_template": "{{ value_json.battery_time_remaining_h "
                           "| default('unknown') }}",
     },
     {
@@ -125,6 +158,20 @@ ENTITIES: list[dict] = [
         "value_template": "{{ value_json.record_bytes "
                           "| default('unknown') }}",
     },
+]
+
+
+# Entities that earlier versions announced and this one no longer does, as
+# (component, suffix). Home Assistant keeps a retained discovery config until
+# it is overwritten, so the publisher sends an empty retained payload to each
+# of these config topics with every discovery round; HA then removes the
+# entity, and the broker drops the retained message.
+#   * battery_time_to_empty: fed by the headband gauge's TIME_TO_EMPTY_S,
+#     which counts down about 1.43x too fast; replaced by
+#     battery_time_remaining (voltage-based). The raw value stays in
+#     status.json as battery_time_to_empty_s.
+RETIRED_ENTITIES: list[tuple[str, str]] = [
+    ("sensor", "battery_time_to_empty"),
 ]
 
 
@@ -327,8 +374,12 @@ class HaMqttPublisher:
         eeg = samples.get("EEG") if isinstance(samples, dict) else None
         numeric = {
             "battery_percent": status.get("battery_percent") if status else None,
-            "battery_time_to_empty_s":
-                status.get("battery_time_to_empty_s") if status else None,
+            "battery_voltage_mv":
+                status.get("battery_voltage_mv") if status else None,
+            "battery_current_ma":
+                status.get("battery_current_ma") if status else None,
+            "battery_time_remaining_h":
+                status.get("battery_time_remaining_h") if status else None,
             "last_data_age_s": status.get("last_data_age_s") if status else None,
             "eeg_samples": eeg,
             "record_bytes": status.get("record_bytes") if status else None,
@@ -375,13 +426,21 @@ class HaMqttPublisher:
             payload["json_attributes"] = ATTRIBUTES
         return payload
 
+    def _config_topic(self, component: str, suffix: str) -> str:
+        return (f"{self._discovery_prefix}/{component}/"
+                f"{self.device_id}_{suffix}/config")
+
     def _publish_discovery(self) -> None:
         for entity in ENTITIES:
-            topic = (f"{self._discovery_prefix}/{entity['component']}/"
-                     f"{self.device_id}_{entity['suffix']}/config")
+            topic = self._config_topic(entity["component"], entity["suffix"])
             self._client.publish(
                 topic, json.dumps(self._discovery_payload(entity)),
                 qos=1, retain=True)
+        # An empty retained payload removes the entity from HA and clears the
+        # retained config on the broker (see RETIRED_ENTITIES).
+        for component, suffix in RETIRED_ENTITIES:
+            self._client.publish(self._config_topic(component, suffix), "",
+                                 qos=1, retain=True)
 
     # -- paho callbacks --------------------------------------------------------
 
