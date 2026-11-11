@@ -39,11 +39,16 @@ STATE_COLORS = {
 # Preferred row order for the status table; anything else is appended.
 STATUS_ORDER = [
     "version", "updated", "address", "preset", "state", "connected",
-    "device_name", "firmware", "battery_percent", "battery_time_to_empty_s",
+    "device_name", "firmware", "battery_percent", "battery_voltage_mv", "battery_current_ma", "battery_time_remaining_h",
     "samples", "last_data_age_s", "connected_since", "process_started",
     "connect_count", "failed_attempts", "last_error", "record_file",
     "record_bytes",
 ]
+
+# status.json fields left out of the status table (still in /status.json).
+# battery_time_to_empty_s is the headband gauge's figure, which counts down
+# about 1.43x too fast; battery_time_remaining_h replaces it.
+STATUS_HIDDEN = {"battery_time_to_empty_s"}
 
 STALE_AFTER_S = 30
 HEALTHZ_MAX_AGE_S = 60
@@ -447,6 +452,13 @@ def fmt_value(key: str, value) -> str:
         return fmt_seconds(value)
     if key == "battery_percent":
         return f"{value}%"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if key == "battery_voltage_mv":
+            return f"{value:.0f} mV"
+        if key == "battery_current_ma":
+            return f"{value:.1f} mA"
+        if key == "battery_time_remaining_h":
+            return f"{value:.1f} h (rough, from voltage)"
     if isinstance(value, dict):
         return ", ".join(f"{k}: {v}" for k, v in value.items())
     if isinstance(value, list):
@@ -548,7 +560,8 @@ def render_index(sup: Supervisor) -> str:
         rows.append('<tr><td colspan="2">no status yet</td></tr>')
     else:
         keys = [k for k in STATUS_ORDER if k in status]
-        keys += sorted(k for k in status if k not in STATUS_ORDER)
+        keys += sorted(k for k in status
+                       if k not in STATUS_ORDER and k not in STATUS_HIDDEN)
         for k in keys:
             rows.append(f"<tr><th>{html.escape(k)}</th>"
                         f"<td>{html.escape(fmt_value(k, status[k]))}</td></tr>")

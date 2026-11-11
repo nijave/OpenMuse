@@ -28,6 +28,9 @@ STATUS_ALIVE = {
     "firmware": "1.2.3",
     "battery_percent": 80,
     "battery_time_to_empty_s": 7200,
+    "battery_voltage_mv": 3818.0,
+    "battery_current_ma": -11.6,
+    "battery_time_remaining_h": 8.79,
     "samples": {"EEG": 1234, "ACCGYRO": 99, "OPTICS": 5},
     "last_data_age_s": 0.4,
     "connected_since": 1000.0,
@@ -162,7 +165,7 @@ def device_blocks(client: FakeClient) -> set:
     # known; only the latest payload per config topic is in force.
     latest: dict[str, dict] = {}
     for topic, payload, _, _ in client.published:
-        if topic.endswith("/config"):
+        if topic.endswith("/config") and payload:
             latest[topic] = json.loads(payload)
     return {json.dumps(p["device"], sort_keys=True) for p in latest.values()}
 
@@ -171,7 +174,7 @@ def config_payloads(client: FakeClient) -> dict[str, dict]:
     return {
         topic: json.loads(payload)
         for topic, payload, _, _ in client.published
-        if topic.endswith("/config")
+        if topic.endswith("/config") and payload  # "" clears a retired one
     }
 
 
@@ -240,7 +243,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual((qos, retain), (1, True))
 
     def test_discovery_sent_for_every_entity(self):
-        topics = {t for t, *_ in self.client.published if t.endswith("/config")}
+        topics = set(config_payloads(self.client))
         components = {t.split("/")[1] for t in topics}
         self.assertEqual(components, {"sensor", "binary_sensor"})
         sensors = [t for t in topics if t.startswith("homeassistant/sensor/")]
@@ -248,7 +251,9 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(suffixes, {
             "openmuse_0055da123456_state",
             "openmuse_0055da123456_battery",
-            "openmuse_0055da123456_battery_time_to_empty",
+            "openmuse_0055da123456_battery_voltage",
+            "openmuse_0055da123456_battery_current",
+            "openmuse_0055da123456_battery_time_remaining",
             "openmuse_0055da123456_last_data_age",
             "openmuse_0055da123456_eeg_samples",
             "openmuse_0055da123456_record_bytes",
@@ -298,15 +303,59 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(cfg["value_template"],
                          "{{ value_json.battery_percent | default('unknown') }}")
 
+    def test_battery_voltage_and_current_entities(self):
+        cfgs = config_payloads(self.client)
+        volt = cfgs[
+            "homeassistant/sensor/openmuse_0055da123456_battery_voltage/config"]
+        self.assertEqual(volt["device_class"], "voltage")
+        self.assertEqual(volt["unit_of_measurement"], "mV")
+        self.assertEqual(volt["state_class"], "measurement")
+        self.assertNotIn("entity_category", volt)
+        self.assertEqual(volt["value_template"],
+                         "{{ value_json.battery_voltage_mv "
+                         "| default('unknown') }}")
+        cur = cfgs[
+            "homeassistant/sensor/openmuse_0055da123456_battery_current/config"]
+        self.assertEqual(cur["device_class"], "current")
+        self.assertEqual(cur["unit_of_measurement"], "mA")
+        self.assertEqual(cur["state_class"], "measurement")
+        self.assertEqual(cur["entity_category"], "diagnostic")
+        self.assertEqual(cur["value_template"],
+                         "{{ value_json.battery_current_ma "
+                         "| default('unknown') }}")
+
+    def test_battery_time_remaining_entity(self):
+        cfg = config_payloads(self.client)[
+            "homeassistant/sensor/"
+            "openmuse_0055da123456_battery_time_remaining/config"]
+        self.assertEqual(cfg["device_class"], "duration")
+        self.assertEqual(cfg["unit_of_measurement"], "h")
+        self.assertEqual(cfg["suggested_display_precision"], 1)
+        self.assertEqual(cfg["value_template"],
+                         "{{ value_json.battery_time_remaining_h "
+                         "| default('unknown') }}")
+
+    def test_retired_time_to_empty_entity_cleared(self):
+        # The gauge-based "Battery time to empty" entity is gone: its
+        # retained discovery config is overwritten with an empty retained
+        # payload so HA removes the entity.
+        topic = ("homeassistant/sensor/"
+                 "openmuse_0055da123456_battery_time_to_empty/config")
+        sent = [(p, q, r) for t, p, q, r in self.client.published
+                if t == topic]
+        self.assertTrue(sent)
+        self.assertEqual(set(sent), {("", 1, True)})
+        self.assertNotIn(topic, config_payloads(self.client))
+
+    def test_retired_entity_cleared_again_on_ha_restart(self):
+        topic = ("homeassistant/sensor/"
+                 "openmuse_0055da123456_battery_time_to_empty/config")
+        self.client.published.clear()
+        self.client.fire_message("homeassistant/status", b"online")
+        self.assertIn((topic, "", 1, True), self.client.published)
+
     def test_duration_entities(self):
         cfgs = config_payloads(self.client)
-        empty = cfgs[
-            "homeassistant/sensor/openmuse_0055da123456_battery_time_to_empty/config"]
-        self.assertEqual(empty["device_class"], "duration")
-        self.assertEqual(empty["unit_of_measurement"], "s")
-        self.assertEqual(empty["value_template"],
-                         "{{ value_json.battery_time_to_empty_s "
-                         "| default('unknown') }}")
         age = cfgs[
             "homeassistant/sensor/openmuse_0055da123456_last_data_age/config"]
         self.assertEqual(age["device_class"], "duration")
@@ -371,7 +420,11 @@ class StatePublishTests(unittest.TestCase):
         self.assertEqual(data["state"], "streaming")
         self.assertIs(data["connected"], True)
         self.assertEqual(data["battery_percent"], 80)
-        self.assertEqual(data["battery_time_to_empty_s"], 7200)
+        # The gauge's time to empty is no longer published.
+        self.assertNotIn("battery_time_to_empty_s", data)
+        self.assertEqual(data["battery_voltage_mv"], 3818.0)
+        self.assertEqual(data["battery_current_ma"], -11.6)
+        self.assertEqual(data["battery_time_remaining_h"], 8.79)
         self.assertEqual(data["last_data_age_s"], 0.4)
         self.assertEqual(data["eeg_samples"], 1234)
         self.assertEqual(data["record_bytes"], 5 * 1024 * 1024)
@@ -386,11 +439,14 @@ class StatePublishTests(unittest.TestCase):
     def test_null_numerics_omitted(self):
         status = dict(STATUS_ALIVE)
         status.update(battery_percent=None, battery_time_to_empty_s=None,
+                      battery_voltage_mv=None, battery_current_ma=None,
+                      battery_time_remaining_h=None,
                       last_data_age_s=None, samples=None, record_bytes=None,
                       last_error=None)
         self.pub.publish(status, SUPERVISOR_ALIVE)
         data = self.state_messages()[-1]
-        for key in ("battery_percent", "battery_time_to_empty_s",
+        for key in ("battery_percent", "battery_voltage_mv", "battery_current_ma",
+                    "battery_time_remaining_h",
                     "last_data_age_s", "eeg_samples", "record_bytes",
                     "last_error"):
             self.assertNotIn(key, data)
@@ -468,9 +524,9 @@ class AvailabilityTests(unittest.TestCase):
         self.pub.publish(STATUS_ALIVE, SUPERVISOR_ALIVE)
         self.client.published.clear()
         self.client.fire_message("homeassistant/status", b"online")
-        configs = [t for t, *_ in self.client.published
-                   if t.endswith("/config")]
-        self.assertEqual(len(configs), 7)  # every entity resent
+        configs = [t for t, p, *_ in self.client.published
+                   if t.endswith("/config") and p]
+        self.assertEqual(len(configs), len(ha_mqtt.ENTITIES))  # every entity resent
         # availability is refreshed too
         self.assertTrue(any(t.endswith("/availability")
                             for t, *_ in self.client.published))

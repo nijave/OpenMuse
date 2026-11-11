@@ -124,6 +124,15 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertIn("muse_2026-07-20_1200.txt", body)  # file listing
         self.assertIn("2.0 KB", body)  # human file sizes
 
+    def test_index_hides_gauge_time_to_empty(self):
+        # The gauge's time to empty counts down too fast; the table leaves
+        # it out, /status.json keeps it as raw data.
+        _, body = self.get("/")
+        self.assertNotIn("battery_time_to_empty_s", body)
+        self.assertIn("battery_percent", body)
+        _, raw = self.get("/status.json")
+        self.assertEqual(json.loads(raw)["battery_time_to_empty_s"], 7200)
+
     def test_status_json_merges_supervisor(self):
         code, body = self.get("/status.json")
         self.assertEqual(code, 200)
@@ -408,6 +417,20 @@ class CompressExecutionTests(unittest.TestCase):
         out = subprocess.run(["zstd", "-dc", str(zst)],
                              capture_output=True, check=True).stdout
         self.assertEqual(out, content)
+
+
+class FormatValueTests(unittest.TestCase):
+    def test_battery_fields(self):
+        self.assertEqual(dashboard.fmt_value("battery_voltage_mv", 3818.0),
+                         "3818 mV")
+        self.assertEqual(dashboard.fmt_value("battery_current_ma", -11.56),
+                         "-11.6 mA")
+        self.assertEqual(
+            dashboard.fmt_value("battery_time_remaining_h", 8.79),
+            "8.8 h (rough, from voltage)")
+        # Null (charging, stalled, no data yet) is shown as is.
+        self.assertEqual(dashboard.fmt_value("battery_time_remaining_h", None),
+                         "None")
 
 
 class RotationParsingTests(unittest.TestCase):

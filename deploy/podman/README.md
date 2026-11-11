@@ -89,7 +89,9 @@ manufacturer Interaxon) with these entities:
 | Capture state | `sensor` | `enum` (7 states + unknown) | – | `status.json` `state` (or `not-running` when the child is dead) |
 | Headband connected | `binary_sensor` | `connectivity` | – | `status.json` `connected` |
 | Battery | `sensor` | `battery` | % | `battery_percent` |
-| Battery time to empty | `sensor` | `duration` | s | `battery_time_to_empty_s` |
+| Battery voltage | `sensor` | `voltage` | mV | `battery_voltage_mv` |
+| Battery current | `sensor` | `current` | mA | `battery_current_ma` (diagnostic; negative while discharging) |
+| Battery time remaining | `sensor` | `duration` | h | `battery_time_remaining_h` (rough estimate from the 5-minute median voltage; unknown while charging, stalled or reconnecting) |
 | Seconds since last packet | `sensor` | `duration` | s | `last_data_age_s` (diagnostic) |
 | EEG samples | `sensor` | – | samples | `samples.EEG`, cumulative per process (diagnostic) |
 | Recording size | `sensor` | `data_size` | B | `record_bytes` (diagnostic; HA converts to KB/MB/GB) |
@@ -114,6 +116,15 @@ Implementation notes:
 * Discovery configs are retained, republished when Home Assistant restarts
   (`homeassistant/status` → `online`) and when the firmware version becomes
   known (it lands in the device's `sw_version`).
+* Entities that earlier versions announced are cleared: every discovery
+  round also sends an empty retained payload to their config topics
+  (`RETIRED_ENTITIES` in `ha_mqtt.py`), so Home Assistant removes them and
+  the broker drops the retained config. The "Battery time to empty" sensor
+  (`<device-id>_battery_time_to_empty`, fed by the headband gauge's
+  `TIME_TO_EMPTY_S`, which counts down about 1.43x too fast) is retired this
+  way; "Battery time remaining" replaces it. The raw
+  `battery_time_to_empty_s` stays in `status.json` and `/status.json`, but
+  the dashboard table hides it.
 * MQTT problems never take the supervisor down: connect failures are handled
   by paho's automatic reconnect, publish ticks are skipped while offline, and
   if `paho-mqtt` is not installed the error is logged once and the capture
