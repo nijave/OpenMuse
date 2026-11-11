@@ -92,6 +92,10 @@ class FakeClient:
         self.connected_host = host
         self.connected_port = port
 
+    def connect_async(self, host, port=1883, keepalive=60):
+        self.connected_host = host
+        self.connected_port = port
+
     def loop_start(self):
         self.loop_started = True
 
@@ -511,6 +515,50 @@ class ConnectFailureTests(unittest.TestCase):
         self.assertEqual(
             [t for t, *_ in client.published if t.endswith("/state")],
             ["openmuse/openmuse_0055da123456/state"])
+
+
+class OfflineClient(FakeClient):
+    """FakeClient whose first connect attempt fails like a dead network
+    would (OSError 101 is what paho raised during the 2026-11-11 WiFi
+    outage that restart-looped the container)."""
+
+    def connect_async(self, host, port=1883, keepalive=60):
+        raise OSError(101, "Network is unreachable")
+
+
+class OfflineStartTests(unittest.TestCase):
+    """start() with an unreachable network must not raise and must still
+    start the network loop, so paho keeps retrying the first connect in the
+    background (connect_async + loop_start + reconnect_delay_set)."""
+
+    def setUp(self):
+        FakeClient.instances.clear()
+        self.captured = io.StringIO()
+        with contextlib.redirect_stdout(self.captured):
+            self.pub = make_publisher(client_factory=OfflineClient)
+            self.pub.start()  # must not raise
+
+    def test_start_survives_offline_then_recovers(self):
+        client = FakeClient.instances[-1]
+        self.assertEqual(self.pub.status_line(),
+                         "mqtt: connecting to broker.local:1883")
+        # The network comes back and paho's retry succeeds:
+        client.fire_connect()
+        self.assertEqual(self.pub.status_line(),
+                         "mqtt: connected to broker.local:1883")
+        self.pub.publish(STATUS_ALIVE, SUPERVISOR_ALIVE)
+        self.assertTrue(
+            [t for t, *_ in client.published if t.endswith("/config")])
+        self.assertIn("online",
+                      [p for t, p, *_ in client.published
+                       if t.endswith("/availability")])
+
+    def test_network_loop_started_despite_failed_first_connect(self):
+        client = FakeClient.instances[-1]
+        self.assertTrue(client.loop_started)
+        out = self.captured.getvalue()
+        self.assertIn("MQTT setup for broker.local:1883 failed", out)
+        self.assertIn("Network is unreachable", out)
 
 
 if __name__ == "__main__":

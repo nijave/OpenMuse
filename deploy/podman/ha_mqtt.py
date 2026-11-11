@@ -220,17 +220,41 @@ class HaMqttPublisher:
             log(f"cannot create MQTT client: {exc}; running without MQTT")
             self.enabled = False
             return
-        if self.user:
-            client.username_pw_set(self.user, self.password or None)
-        # LWT: if this process dies without disconnecting, the broker marks
-        # the device unavailable with a retained "offline".
-        client.will_set(self.availability_topic, "offline", qos=1, retain=True)
-        client.on_connect = self._on_connect
-        client.on_disconnect = self._on_disconnect
-        client.on_message = self._on_message
-        client.reconnect_delay_set(min_delay=1, max_delay=60)
-        client.connect(self.host, self.port, keepalive=60)
-        client.loop_start()
+        try:
+            if self.user:
+                client.username_pw_set(self.user, self.password or None)
+            # LWT: if this process dies without disconnecting, the broker marks
+            # the device unavailable with a retained "offline".
+            client.will_set(self.availability_topic, "offline", qos=1,
+                            retain=True)
+            client.on_connect = self._on_connect
+            client.on_disconnect = self._on_disconnect
+            client.on_message = self._on_message
+            client.reconnect_delay_set(min_delay=1, max_delay=60)
+            # connect_async() does no network I/O: paho only records host/port
+            # and switches the client to MQTT_CS_CONNECT_ASYNC. The network
+            # thread started below makes the first attempt and keeps retrying
+            # it with the reconnect_delay_set() backoff while the network is
+            # down (_thread_main() -> loop_forever(retry_first_connection=True)
+            # catches OSError from the first reconnect, waits and retries;
+            # verified against paho-mqtt 2.2.0 client.py). The synchronous
+            # connect() used here before raised OSError straight into the
+            # supervisor and restart-looped the container during the
+            # 2026-11-11 WiFi outage.
+            client.connect_async(self.host, self.port, keepalive=60)
+        except Exception as exc:  # noqa: BLE001 -- never take down the supervisor
+            # Unreachable with a sane host/port; if it ever happens, the
+            # network loop still retries from the connect-async state.
+            log(f"MQTT setup for {self.host}:{self.port} failed: {exc}; "
+                f"the network loop will keep retrying")
+        try:
+            client.loop_start()
+        except Exception as exc:  # noqa: BLE001
+            # Without a network thread nothing will ever connect or publish;
+            # report MQTT as disabled instead of "connecting" forever.
+            log(f"cannot start MQTT network loop: {exc}; running without MQTT")
+            self.enabled = False
+            return
         self._client = client
 
     def stop(self) -> None:
@@ -362,6 +386,14 @@ class HaMqttPublisher:
     # -- paho callbacks --------------------------------------------------------
 
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
+        # Guard the body: paho logs but re-raises callback exceptions, which
+        # would kill the network thread and silently end all MQTT traffic.
+        try:
+            self._on_connect_inner(client, flags, reason_code)
+        except Exception as exc:  # noqa: BLE001
+            log(f"error in MQTT on_connect callback: {exc}")
+
+    def _on_connect_inner(self, client, flags, reason_code):
         if getattr(reason_code, "is_failure", False):
             log(f"MQTT connect to {self.host}:{self.port} failed: {reason_code}")
             return
@@ -380,6 +412,12 @@ class HaMqttPublisher:
         log(f"MQTT disconnected: {reason_code}")
 
     def _on_message(self, client, userdata, msg):
+        try:
+            self._on_message_inner(client, msg)
+        except Exception as exc:  # noqa: BLE001 -- see _on_connect
+            log(f"error in MQTT on_message callback: {exc}")
+
+    def _on_message_inner(self, client, msg):
         if msg.topic == self.ha_status_topic and msg.payload == b"online":
             # Home Assistant restarted and dropped the retained discovery
             # configs; resend them (availability/state are retained anyway).

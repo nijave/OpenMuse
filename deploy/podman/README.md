@@ -74,6 +74,11 @@ dashboard page and under `supervisor` in `/status.json` (`compressing` and
 
 ## Home Assistant over MQTT
 
+MQTT problems never affect recording: if the broker or the network is
+down at startup (or goes away later), the supervisor keeps recording while
+the MQTT client retries the connection in the background (1 s to 60 s
+backoff) and publishes automatically once it is reachable.
+
 Set `MUSE_MQTT_HOST` (and credentials if the broker needs them) to expose the
 capture to Home Assistant through its MQTT discovery integration — the
 headband appears as one device ("Muse S Athena <last 4 MAC octets>",
