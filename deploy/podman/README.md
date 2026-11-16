@@ -105,9 +105,16 @@ Implementation notes:
 
 * All values travel in **one** retained JSON document on
   `<prefix>/<device-id>/state`; each entity reads its key with a
-  `value_template`. Null values are omitted and templates fall back to
-  `unknown`, so a headband without battery info shows "unknown" rather than
-  an error.
+  `value_template`. Numeric keys are always sent, as JSON `null` when there
+  is no value, and the numeric templates end in `| default(None)`. Home
+  Assistant sets a numeric MQTT sensor to unknown only when the template
+  renders `None`; any other string, such as `unknown`, fails validation, and
+  the sensor keeps its old value.
+* While the headband is not connected (or the capture child is dead), the
+  publisher sends the battery percentage, voltage, current, time remaining
+  and seconds since last packet as `null`, so those sensors show unknown
+  instead of the last session's readings. `status.json` keeps the last
+  readings. EEG samples and recording size keep their values.
 * Availability is `<prefix>/<device-id>/availability`: retained `online` on
   connect, retained `offline` on clean shutdown, and an LWT publishes
   `offline` if the container dies without disconnecting.
