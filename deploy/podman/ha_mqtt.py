@@ -35,6 +35,19 @@ STATES = [
 ATTRIBUTES = ["samples", "record_file", "firmware", "device_name",
               "last_error", "connect_count", "failed_attempts"]
 
+def numeric_template(key: str) -> str:
+    """value_template for a numeric sensor reading `key` from the state JSON.
+
+    Home Assistant's MQTT sensor sets a numeric sensor to unknown only when
+    the template renders the string 'None' (PAYLOAD_NONE in
+    homeassistant/components/mqtt/sensor.py; a JSON null renders as 'None').
+    Any other non-numeric string, such as 'unknown', fails validation: HA
+    logs a ValueError and keeps the previous value. default(None) covers an
+    absent key the same way as a null one; 0 still renders as 0.
+    """
+    return f"{{{{ value_json.{key} | default(None) }}}}"
+
+
 # One entry per discovered entity. `suffix` extends the device id to make the
 # HA unique_id; `template` extracts the value from the shared JSON state
 # topic. Components/device classes:
@@ -81,11 +94,9 @@ ENTITIES: list[dict] = [
         "device_class": "battery",
         "unit": "%",
         "state_class": "measurement",
-        # HA's `default` filter replaces an *undefined* value, so an omitted
-        # (null) battery_percent renders as "unknown" while 0 still shows.
+        # Unknown when the key is null or absent; see numeric_template().
         "template_key": "battery_percent",
-        "value_template": "{{ value_json.battery_percent "
-                          "| default('unknown') }}",
+        "value_template": numeric_template("battery_percent"),
     },
     {
         "component": "sensor",
@@ -96,8 +107,7 @@ ENTITIES: list[dict] = [
         "state_class": "measurement",
         "suggested_display_precision": 0,
         "template_key": "battery_voltage_mv",
-        "value_template": "{{ value_json.battery_voltage_mv "
-                          "| default('unknown') }}",
+        "value_template": numeric_template("battery_voltage_mv"),
     },
     {
         "component": "sensor",
@@ -109,8 +119,7 @@ ENTITIES: list[dict] = [
         "suggested_display_precision": 1,
         "entity_category": "diagnostic",
         "template_key": "battery_current_ma",
-        "value_template": "{{ value_json.battery_current_ma "
-                          "| default('unknown') }}",
+        "value_template": numeric_template("battery_current_ma"),
     },
     {
         "component": "sensor",
@@ -122,8 +131,7 @@ ENTITIES: list[dict] = [
         "unit": "h",
         "suggested_display_precision": 1,
         "template_key": "battery_time_remaining_h",
-        "value_template": "{{ value_json.battery_time_remaining_h "
-                          "| default('unknown') }}",
+        "value_template": numeric_template("battery_time_remaining_h"),
     },
     {
         "component": "sensor",
@@ -133,8 +141,7 @@ ENTITIES: list[dict] = [
         "unit": "s",
         "entity_category": "diagnostic",
         "template_key": "last_data_age_s",
-        "value_template": "{{ value_json.last_data_age_s "
-                          "| default('unknown') }}",
+        "value_template": numeric_template("last_data_age_s"),
     },
     {
         "component": "sensor",
@@ -144,7 +151,7 @@ ENTITIES: list[dict] = [
         "state_class": "total_increasing",
         "entity_category": "diagnostic",
         "template_key": "eeg_samples",
-        "value_template": "{{ value_json.eeg_samples | default('unknown') }}",
+        "value_template": numeric_template("eeg_samples"),
     },
     {
         "component": "sensor",
@@ -155,10 +162,18 @@ ENTITIES: list[dict] = [
         "suggested_display_precision": 0,
         "entity_category": "diagnostic",
         "template_key": "record_bytes",
-        "value_template": "{{ value_json.record_bytes "
-                          "| default('unknown') }}",
+        "value_template": numeric_template("record_bytes"),
     },
 ]
+
+
+# State payload keys that describe the live headband link. Their last
+# readings stay in status.json after the link drops (the stream keeps them
+# while it reconnects), so the payload sends them as null whenever the
+# headband is not connected and Home Assistant shows unknown, not an old
+# value. eeg_samples and record_bytes stay: they still mean something.
+LINK_KEYS = ["battery_percent", "battery_voltage_mv", "battery_current_ma",
+             "battery_time_remaining_h", "last_data_age_s"]
 
 
 # Entities that earlier versions announced and this one no longer does, as
@@ -384,11 +399,15 @@ class HaMqttPublisher:
             "eeg_samples": eeg,
             "record_bytes": status.get("record_bytes") if status else None,
         }
-        for key, value in numeric.items():
-            # Null numerics are left out so the templates' default('unknown')
-            # kicks in (HA renders "unknown"); 0 is kept.
-            if value is not None:
-                payload[key] = value
+        if not connected:
+            for key in LINK_KEYS:
+                numeric[key] = None
+        # Every numeric key is sent, null included: a JSON null renders as
+        # 'None' and sets the HA sensor to unknown (see numeric_template()).
+        # A key left out would also render 'None' with the current
+        # templates, but an explicit null also resets sensors whose
+        # retained discovery config still has an older template.
+        payload.update(numeric)
         for key in ATTRIBUTES:
             value = status.get(key) if status else None
             if value is not None:

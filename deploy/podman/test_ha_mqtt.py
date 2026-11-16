@@ -9,6 +9,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+try:  # Home Assistant renders value_templates with Jinja2
+    import jinja2
+except ImportError:  # pragma: no cover -- template tests are skipped
+    jinja2 = None
+
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("ha_mqtt", HERE / "ha_mqtt.py")
 ha_mqtt = importlib.util.module_from_spec(spec)
@@ -41,6 +46,25 @@ STATUS_ALIVE = {
     "record_file": "/data/muse_2026-07-20_1200.txt",
     "record_bytes": 5 * 1024 * 1024,
 }
+
+# The headband dropped and the capture is retrying. status.json keeps the
+# last session's battery readings and packet age (seen on piiot on
+# 2026-11-16: battery 100 %, 4154.8 mV, -7.5 mA, 6.16 s while reconnecting).
+STATUS_DISCONNECTED = dict(
+    STATUS_ALIVE,
+    state="reconnecting",
+    connected=False,
+    battery_percent=100.0,
+    battery_voltage_mv=4154.765625,
+    battery_current_ma=-7.5,
+    battery_time_remaining_h=None,
+    last_data_age_s=6.159823632000098,
+)
+
+# Sensors whose last value is stale once the headband link is down, by the
+# state payload key they read.
+LINK_KEYS = ["battery_percent", "battery_voltage_mv", "battery_current_ma",
+             "battery_time_remaining_h", "last_data_age_s"]
 
 SUPERVISOR_ALIVE = {
     "child_alive": True,
@@ -301,7 +325,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(cfg["unit_of_measurement"], "%")
         self.assertEqual(cfg["state_class"], "measurement")
         self.assertEqual(cfg["value_template"],
-                         "{{ value_json.battery_percent | default('unknown') }}")
+                         "{{ value_json.battery_percent | default(None) }}")
 
     def test_battery_voltage_and_current_entities(self):
         cfgs = config_payloads(self.client)
@@ -313,7 +337,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotIn("entity_category", volt)
         self.assertEqual(volt["value_template"],
                          "{{ value_json.battery_voltage_mv "
-                         "| default('unknown') }}")
+                         "| default(None) }}")
         cur = cfgs[
             "homeassistant/sensor/openmuse_0055da123456_battery_current/config"]
         self.assertEqual(cur["device_class"], "current")
@@ -322,7 +346,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(cur["entity_category"], "diagnostic")
         self.assertEqual(cur["value_template"],
                          "{{ value_json.battery_current_ma "
-                         "| default('unknown') }}")
+                         "| default(None) }}")
 
     def test_battery_time_remaining_entity(self):
         cfg = config_payloads(self.client)[
@@ -333,7 +357,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(cfg["suggested_display_precision"], 1)
         self.assertEqual(cfg["value_template"],
                          "{{ value_json.battery_time_remaining_h "
-                         "| default('unknown') }}")
+                         "| default(None) }}")
 
     def test_retired_time_to_empty_entity_cleared(self):
         # The gauge-based "Battery time to empty" entity is gone: its
@@ -368,7 +392,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(cfg["state_class"], "total_increasing")
         self.assertEqual(cfg["unit_of_measurement"], "samples")
         self.assertEqual(cfg["value_template"],
-                         "{{ value_json.eeg_samples | default('unknown') }}")
+                         "{{ value_json.eeg_samples | default(None) }}")
 
     def test_record_size_entity(self):
         cfg = config_payloads(self.client)[
@@ -436,7 +460,10 @@ class StatePublishTests(unittest.TestCase):
         self.assertEqual(data["connect_count"], 2)
         self.assertEqual(data["failed_attempts"], 1)
 
-    def test_null_numerics_omitted(self):
+    def test_null_numerics_sent_as_null(self):
+        # An explicit JSON null renders as 'None' in Home Assistant, which
+        # sets the sensor to unknown. An omitted key would leave whatever
+        # the sensor showed before.
         status = dict(STATUS_ALIVE)
         status.update(battery_percent=None, battery_time_to_empty_s=None,
                       battery_voltage_mv=None, battery_current_ma=None,
@@ -447,11 +474,37 @@ class StatePublishTests(unittest.TestCase):
         data = self.state_messages()[-1]
         for key in ("battery_percent", "battery_voltage_mv", "battery_current_ma",
                     "battery_time_remaining_h",
-                    "last_data_age_s", "eeg_samples", "record_bytes",
-                    "last_error"):
-            self.assertNotIn(key, data)
+                    "last_data_age_s", "eeg_samples", "record_bytes"):
+            self.assertIn(key, data)
+            self.assertIsNone(data[key], key)
+        self.assertNotIn("last_error", data)  # attributes are still omitted
         self.assertIn("state", data)
         self.assertIn("connected", data)
+
+    def test_disconnected_link_values_sent_as_null(self):
+        self.pub.publish(STATUS_DISCONNECTED, SUPERVISOR_ALIVE)
+        data = self.state_messages()[-1]
+        self.assertIs(data["connected"], False)
+        for key in LINK_KEYS:
+            self.assertIn(key, data)
+            self.assertIsNone(data[key], key)
+        # Counters and the file size stay meaningful without the link.
+        self.assertEqual(data["eeg_samples"], 1234)
+        self.assertEqual(data["record_bytes"], 5 * 1024 * 1024)
+
+    def test_child_dead_link_values_sent_as_null(self):
+        sup = dict(SUPERVISOR_ALIVE, child_alive=False)
+        self.pub.publish(STATUS_ALIVE, sup)
+        data = self.state_messages()[-1]
+        for key in LINK_KEYS:
+            self.assertIsNone(data[key], key)
+
+    def test_stalled_but_connected_keeps_packet_age(self):
+        status = dict(STATUS_ALIVE, state="stalled", last_data_age_s=12.5)
+        self.pub.publish(status, SUPERVISOR_ALIVE)
+        data = self.state_messages()[-1]
+        self.assertEqual(data["last_data_age_s"], 12.5)
+        self.assertEqual(data["battery_voltage_mv"], 3818.0)
 
     def test_child_dead_not_running(self):
         sup = dict(SUPERVISOR_ALIVE, child_alive=False)
@@ -488,6 +541,93 @@ class StatePublishTests(unittest.TestCase):
         idx = [t for t, *_ in self.client.published].index(self.state_topic)
         _, _, qos, retain = self.client.published[idx]
         self.assertEqual((qos, retain), (1, True))
+
+
+def ha_numeric_sensor_state(value_template: str, payload: str):
+    """What Home Assistant 2026.11's MQTT sensor does with one state message
+    when it expects a number (device_class/unit/state_class set):
+    homeassistant/components/mqtt/sensor.py _update_state(). The rendered
+    string 'None' sets the state to unknown (returned as None); '' is
+    ignored (the old state stays); anything else must parse as a number,
+    or HA logs a ValueError and keeps the old state (raised here)."""
+    rendered = jinja2.Environment().from_string(value_template).render(
+        value_json=json.loads(payload))
+    if rendered == "None":
+        return None
+    if rendered == "":
+        raise ValueError("empty state ignored; the old value stays")
+    return float(rendered)  # ValueError for 'unknown' and other strings
+
+
+@unittest.skipIf(jinja2 is None, "jinja2 is not installed")
+class TemplateBehaviourTests(unittest.TestCase):
+    """Render the discovery value_templates against the published state
+    payloads and apply Home Assistant's numeric-sensor rules."""
+
+    def setUp(self):
+        FakeClient.instances.clear()
+        self.pub = make_publisher()
+        self.pub.start()
+        self.client = FakeClient.instances[-1]
+        self.client.fire_connect()
+        self.state_topic = "openmuse/openmuse_0055da123456/state"
+
+    def numeric_entities(self) -> list[dict]:
+        return [e for e in ha_mqtt.ENTITIES if "template_key" in e]
+
+    def states_for(self, payload: str) -> dict:
+        return {e["template_key"]:
+                ha_numeric_sensor_state(e["value_template"], payload)
+                for e in self.numeric_entities()}
+
+    def last_state_payload(self) -> str:
+        return [p for t, p, _, _ in self.client.published
+                if t == self.state_topic][-1]
+
+    def test_connected_shows_live_values(self):
+        self.pub.publish(STATUS_ALIVE, SUPERVISOR_ALIVE)
+        states = self.states_for(self.last_state_payload())
+        self.assertEqual(states["battery_percent"], 80)
+        self.assertEqual(states["battery_voltage_mv"], 3818.0)
+        self.assertEqual(states["battery_current_ma"], -11.6)
+        self.assertEqual(states["battery_time_remaining_h"], 8.79)
+        self.assertEqual(states["last_data_age_s"], 0.4)
+        self.assertEqual(states["eeg_samples"], 1234)
+
+    def test_zero_is_a_value_not_unknown(self):
+        status = dict(STATUS_ALIVE, battery_percent=0, battery_current_ma=0.0)
+        self.pub.publish(status, SUPERVISOR_ALIVE)
+        states = self.states_for(self.last_state_payload())
+        self.assertEqual(states["battery_percent"], 0)
+        self.assertEqual(states["battery_current_ma"], 0)
+
+    def test_disconnected_link_sensors_unknown(self):
+        self.pub.publish(STATUS_DISCONNECTED, SUPERVISOR_ALIVE)
+        states = self.states_for(self.last_state_payload())
+        for key in LINK_KEYS:
+            self.assertIsNone(states[key], key)
+
+    def test_child_dead_link_sensors_unknown(self):
+        sup = dict(SUPERVISOR_ALIVE, child_alive=False)
+        self.pub.publish(STATUS_ALIVE, sup)
+        states = self.states_for(self.last_state_payload())
+        for key in LINK_KEYS:
+            self.assertIsNone(states[key], key)
+
+    def test_absent_keys_render_unknown(self):
+        # A payload without the numeric keys (as published by the previous
+        # version while disconnected): every numeric sensor goes unknown
+        # instead of being rejected and keeping its old value.
+        payload = json.dumps({"state": "connecting", "connected": False})
+        for key, state in self.states_for(payload).items():
+            self.assertIsNone(state, key)
+
+    def test_null_keys_render_unknown(self):
+        payload = json.dumps({"state": "connecting", "connected": False,
+                              **{e["template_key"]: None
+                                 for e in self.numeric_entities()}})
+        for key, state in self.states_for(payload).items():
+            self.assertIsNone(state, key)
 
 
 class AvailabilityTests(unittest.TestCase):
