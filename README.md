@@ -70,7 +70,7 @@ import OpenMuse
 with open("data.txt", "r", encoding="utf-8") as f:
     messages = f.readlines()
 # or, for plain/.gz/.zst files (e.g. muse_*.txt.zst written by the
-# deploy/podman capture container):
+# sleep-analyzer capture container):
 messages = OpenMuse.read_rawdata_lines("data.txt.zst")
 data = OpenMuse.decode_rawdata(messages)
 
