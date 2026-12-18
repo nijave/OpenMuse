@@ -151,6 +151,10 @@ ACC_SCALE = 0.0000610352
 GYRO_SCALE = -0.0074768
 OPTICS_SCALE = 1.0 / 32768.0
 EEG_SCALE = 1450.0 / 16383.0
+# µV per count for the DRL/REF pair (TAG 0x53): an unsigned 14-bit count
+# spans 0 to 2.9 V, so count 16383 is 2.9e6 µV. Source: libmuse 8.0.9
+# ParsedPacket::convert, DRL_REF branch.
+DRLREF_SCALE = 2.9e6 / 16383.0
 
 # Standard channel label definitions shared across modules
 EEG_CHANNELS = (
@@ -566,24 +570,27 @@ def _decode_drlref_data(data_bytes: bytes) -> Optional[np.ndarray]:
     """
     Decode DRL/REF data (24 bytes → 6 samples × 2 channels, TAG 0x53).
 
-    Channel 0 = DRL (driven electrode), channel 1 = REF (reference). The µV
-    scale below is provisional: these electrodes share the EEG analog
-    front-end, pending further calibration.
+    Channel 0 = DRL (driven electrode), channel 1 = REF (reference). Each
+    16-bit little-endian word carries an unsigned 14-bit count (the top two
+    bits are ignored, matching libmuse 8.0.9's Ble4DrlBuffer::receive_data).
+    Counts are converted to µV with DRLREF_SCALE (2.9e6 / 16383), per
+    libmuse 8.0.9's ParsedPacket::convert, DRL_REF branch. Count 0 maps to
+    0 µV and 16383 to 2.9e6 µV; the front end rests near count 8224, i.e.
+    about 1.45e6 µV (the mid-supply bias). This is the vendor's scale, not
+    a provisional one.
 
-    Returns: np.ndarray shape (6, 2) with columns [DRL, REF]
+    Returns: np.ndarray shape (6, 2) float32 with columns [DRL, REF], in µV
     """
     if len(data_bytes) < 24:
         return None
 
-    # Parse 12 int16 values, reshape to 6 samples × 2 channels (interleaved
-    # [DRL, REF, DRL, REF, ...])
-    data = np.frombuffer(data_bytes[:24], dtype="<i2", count=12).reshape(6, 2)
-    data = data.astype(np.float32)
+    # Parse 12 unsigned 16-bit LE words, mask to the low 14 bits, reshape to
+    # 6 samples × 2 channels (interleaved [DRL, REF, DRL, REF, ...]).
+    data = np.frombuffer(data_bytes[:24], dtype="<u2", count=12).reshape(6, 2)
+    data = (data & 0x3FFF).astype(np.float64) * DRLREF_SCALE
 
-    # Apply the EEG µV scale (provisional, shared analog front-end)
-    data *= EEG_SCALE
-
-    return data
+    # Values reach 2.9e6 µV with a 177 µV step, so float32 is exact enough.
+    return data.astype(np.float32)
 
 
 def _decode_battery_data(data_bytes: bytes, tag_byte: int) -> Optional[np.ndarray]:

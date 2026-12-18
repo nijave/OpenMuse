@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **DRL/REF Scale Corrected to Vendor Conversion**: DRL/REF values (TAG 0x53) are now decoded with the vendor's scale from libmuse 8.0.9 instead of the provisional EEG scale. Each 16-bit word is read as an unsigned 14-bit count and multiplied by 2.9e6/16383 (≈177.0 µV per count, spanning 0–2.9 V), making the values about 2000× larger than before and resting values ≈1.45e6 µV (the front end's mid-supply bias). Recordings store raw packets, so re-decoding existing recordings yields the new values.
+
 ### Fixed
 - Parse `0x88` status bodies as 20 bytes, preserving following sensor subpackets and battery readings instead of fabricating EEG/OPTICS channel variants.
 - Reject short packet headers and unknown/truncated primary bodies without reinterpreting their payload as tagged sensor subpackets.
