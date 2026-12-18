@@ -13,6 +13,7 @@ from datetime import datetime
 
 import numpy as np
 from OpenMuse.decode import (
+    DRLREF_SCALE,
     parse_message,
     decode_rawdata,
     SENSORS,
@@ -23,6 +24,7 @@ from OpenMuse.decode import (
     _decode_drlref_data,
     _parse_packets,
     EEG_SCALE,
+    DRLREF_SCALE,
 )
 
 
@@ -648,7 +650,8 @@ class TestDRLRef(unittest.TestCase):
         """Unit test for _decode_drlref_data with a real 24-byte 0x53 body.
 
         Captured on a live Muse S Athena (firmware 3.1.29). Layout: 6 samples
-        x 2 channels, int16 LE, interleaved [DRL, REF, ...].
+        x 2 channels, unsigned 14-bit counts in 16-bit LE words, interleaved
+        [DRL, REF, ...].
         """
         data_bytes = bytes.fromhex(
             "202045201f204c2020204a201f204b201f204c2020204c20"
@@ -660,13 +663,37 @@ class TestDRLRef(unittest.TestCase):
         self.assertIsInstance(result, np.ndarray)
         self.assertEqual(result.shape, (6, 2))
 
-        # Compare pre-scale integers so the test is independent of EEG_SCALE.
+        # Compare pre-scale integers so the test is independent of DRLREF_SCALE.
         expected_drl = np.array([8224, 8223, 8224, 8223, 8223, 8224])
         expected_ref = np.array([8261, 8268, 8266, 8267, 8268, 8268])
-        raw = np.rint(result / EEG_SCALE).astype(int)
+        raw = np.rint(result / DRLREF_SCALE).astype(int)
 
         np.testing.assert_array_equal(raw[:, 0], expected_drl)
         np.testing.assert_array_equal(raw[:, 1], expected_ref)
+
+        # The vendor scale maps count 0..16383 to 0..2.9 V in µV; a resting
+        # count of 8224 sits at the front end's mid-supply bias (~1.45 V).
+        expected_first_drl_uv = 8224 * 2.9e6 / 16383.0
+        self.assertAlmostEqual(
+            float(result[0, 0]), expected_first_drl_uv, delta=1.0
+        )
+
+    def test_drlref_ignores_top_bits(self):
+        """Bits 14 and 15 of each 16-bit word must be ignored.
+
+        The device packs unsigned 14-bit counts into 16-bit LE words, so any
+        bits above bit 13 are noise and must be masked off before scaling.
+        """
+        base = bytes.fromhex(
+            "202045201f204c2020204a201f204b201f204c2020204c20"
+        )
+        words = np.frombuffer(base, dtype="<u2", count=12)
+        noisy = ((words | (1 << 14)) | (1 << 15)).astype("<u2")
+
+        result_base = _decode_drlref_data(base)
+        result_noisy = _decode_drlref_data(noisy.tobytes())
+
+        np.testing.assert_array_equal(result_noisy, result_base)
 
     def test_decode_drlref_data_short_input(self):
         """Truncated 0x53 bodies must be rejected, not decoded."""
