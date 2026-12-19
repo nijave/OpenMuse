@@ -1,7 +1,7 @@
-# Build context for the openmuse-capture image (used with
-# `podman build -f deploy/podman/Containerfile .` from the repo root).
-# The repo is copied into /src and installed with `pip install --no-deps`,
-# so keep the image lean: no VCS, secrets, tests, media or captured data.
+# The capture image is built from the sleep-analyzer repository, which passes this
+# checkout to `podman build` as an extra build context and copies named paths
+# only (pyproject.toml, README.md, OpenMuse/). This list keeps VCS data,
+# secrets, tests, media and captured data out of that context.
 .git
 .gitignore
 secret/
