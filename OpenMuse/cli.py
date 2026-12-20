@@ -181,6 +181,17 @@ def main(argv=None):
         "connect attempt. Default: the BlueZ default adapter.",
     )
 
+    p_stream.add_argument(
+        "--timestamps",
+        default="legacy",
+        choices=["legacy", "device"],
+        help="How sample times are made before the clock model maps them to "
+        "LSL time. legacy (default): counted from the stream start at the "
+        "nominal rate; BLE gaps are closed up. device: from the headband's "
+        "own clock stamps (new firmware), so gaps keep their length and "
+        "samples follow the true rate; old firmware falls back to legacy.",
+    )
+
     def handle_stream(ns):
         from .stream import stream
 
@@ -208,6 +219,7 @@ def main(argv=None):
             status_file=ns.status_file,
             status_interval=ns.status_interval,
             adapter=ns.adapter,
+            timestamps=ns.timestamps,
         )
         return 0
 

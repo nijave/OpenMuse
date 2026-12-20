@@ -62,6 +62,7 @@ class ScriptedStream:
         streams=None,
         status=None,
         adapter=None,
+        timestamps="legacy",
     ):
         self.calls.append((duration, streams))
         self.adapters.append(adapter)

@@ -84,6 +84,8 @@ data["ACCGYRO"].plot(
 
 ![](./media/example_accgyro.png)
 
+By default the `time` column counts seconds from each stream's first sample at the nominal rate, so samples lost over Bluetooth leave no gap. For recordings from new firmware (`0x88` status packets), `decode_rawdata(messages, timestamps="device")` takes the time from the headband's own clock stamps instead: a gap keeps its real length, and each gap-free run is spaced at its fitted sampling rate (which can differ from the nominal one by several percent, e.g. DRL/REF). The values are seconds on the headband clock, not the host clock; the headband clock is not always set to wall time. Streams from old firmware have no usable stamps and keep the default timestamps, with a warning. `data["EEG"].attrs` tells which kind of time a stream got (`"timestamps"`) and how many gap-free runs it has (`"n_runs"`).
+
 > [!NOTE]
 > Reading `.zst` recordings needs the optional `zstandard` package
 > (`pip install OpenMuse[zstd]`) or the `zstd` command-line binary on PATH;
@@ -111,6 +113,7 @@ The following options are available:
 - `--reconnect-attempts` / `--reconnect-delay`: Maximum consecutive failed reconnect attempts (default 5) and seconds between attempts (default 3.0); the attempt counter resets after any 30 s of successful streaming
 - `--status-file PATH`: Write a machine-readable JSON status file for external dashboards (process state, connection status, battery, sample counts); with multiple devices, one file per device is written with the address inserted before the extension
 - `--status-interval SECONDS`: Minimum seconds between periodic status file updates while running (default 5.0); state transitions are always written immediately
+- `--timestamps {legacy,device}`: How sample times are made before the clock model maps them to LSL time. `legacy` (default) counts samples from the stream start at the nominal rate. `device` (new firmware only) uses the headband's clock stamps, so lost packets leave a gap of the right length and samples follow the true rate; streams without stamps fall back to `legacy` with a warning
 
 #### Status file
 

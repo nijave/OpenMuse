@@ -24,6 +24,11 @@ linear drift caused by Bluetooth buffer bloat (latency spikes).
    - A t=0 relative timestamp based on the device's 256kHz crystal oscillator.
    - This clock is physically stable and accurate over short/medium durations.
 
+   With ``timestamps="device"`` (``--timestamps device``, new firmware only)
+   device_time comes instead from the headband's per-subpacket clock stamps
+   (see _decode_device_time): seconds since the stream's first stamp, with
+   BLE gaps kept and samples spaced at the tracked true rate.
+
 2. **lsl_now** (from local_clock()):
    - The computer's LSL clock (arrival time). This is subject to network jitter
      and buffer bloat (asymmetric latency).
@@ -154,12 +159,14 @@ from .decode import (
     ACCGYRO_CHANNELS,
     BATTERY_CHANNELS,
     DRL_CHANNELS,
+    SENSORS,
     make_timestamps,
     parse_message,
     select_eeg_channels,
     select_optics_channels,
 )
 from .adapter import resolve_adapter
+from .device_timing import LiveRunPlacer
 from .battery import BatteryEstimator, battery_status_fields
 from .muse import MuseS
 from .status import StatusWriter, status_path_for_device
@@ -205,6 +212,12 @@ class SensorStream:
     sample_counter: int = 0
     last_update_device_time: float = -1.0
 
+    # Device-clock timestamps (timestamps="device"; see _decode_device_time)
+    timestamps: str = "legacy"
+    placers: Dict[int, LiveRunPlacer] = field(default_factory=dict)  # per TAG
+    device_origin_ns: Optional[int] = None  # device time that maps to 0.0
+    device_fallback: bool = False  # no device stamps: legacy from then on
+
 
 def create_stream_outlet(
     sensor_type: str,
@@ -212,6 +225,7 @@ def create_stream_outlet(
     device_name: str,
     device_id: str,
     clock_model: str,
+    timestamps: str = "legacy",
 ) -> SensorStream:
     """Create an LSL outlet for a specific sensor stream."""
     if sensor_type == "EEG":
@@ -265,7 +279,92 @@ def create_stream_outlet(
         clock_instance = clock_class(window_len_sec=window_len)
     else:
         clock_instance = clock_entry()
-    return SensorStream(outlet=StreamOutlet(info), clock=clock_instance)
+    return SensorStream(
+        outlet=StreamOutlet(info), clock=clock_instance, timestamps=timestamps
+    )
+
+
+def _decode_device_time(
+    sensor_type: str,
+    pkt_list: List[dict],
+    stream: SensorStream,
+    verbose: bool = True,
+) -> Optional[np.ndarray]:
+    """
+    Decode subpackets with sample times from the device clock (opt-in).
+
+    The live counterpart of decode_rawdata(timestamps="device"). Each
+    subpacket's device stamp is the time of its last sample; a per-TAG
+    LiveRunPlacer spaces the samples at the tracked sampling period and
+    starts a new run where the per-TAG index skips or the stamp jumps, so
+    lost subpackets leave a gap of the right length instead of being closed
+    up. Times are returned in seconds relative to the first device stamp of
+    this stream (stream.device_origin_ns), which keeps the numbers as small
+    as legacy device_time for the clock models; the clock models then map
+    them to LSL time as usual.
+
+    Subpackets stamped at or before the last accepted one of their TAG are
+    dropped (repeats, or stale leftovers). Narrower subpackets are
+    NaN-padded to the outlet's channel count, wider ones dropped.
+
+    Returns None, after one RuntimeWarning per stream, if the subpackets
+    have no device stamps (old firmware): the caller then uses legacy
+    make_timestamps for this stream from here on.
+    """
+    if any(pkt.get("device_time_ns") is None for pkt in pkt_list):
+        stream.device_fallback = True
+        warnings.warn(
+            f"[{sensor_type}] no device clock stamps (old firmware); "
+            "using legacy timestamps for this stream.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+
+    expected_channels = stream.outlet.n_channels
+    times = []
+    rows = []
+    for pkt in sorted(pkt_list, key=lambda p: p["device_time_ns"]):
+        tag = pkt["tag_byte"]
+        placer = stream.placers.get(tag)
+        if placer is None:
+            config = SENSORS[tag]
+            placer = LiveRunPlacer(config["n_samples"], config["rate"])
+            stream.placers[tag] = placer
+        t_ns = placer.place(pkt["device_time_ns"], pkt["subpkt_index"])
+        if t_ns is None:
+            continue
+
+        data = pkt["data"]
+        if data.ndim == 1:
+            data = data.reshape(-1, 1)
+        width = data.shape[1]
+        if width != expected_channels:
+            if width > expected_channels:
+                if verbose:
+                    print(
+                        f"[{sensor_type}] Skipping packet with {width} channels "
+                        f"(tag={hex(tag)}), expected {expected_channels}"
+                    )
+                continue
+            if verbose:
+                print(
+                    f"[{sensor_type}] Padding packet with {width} channels "
+                    f"(tag={hex(tag)}) to {expected_channels} channels "
+                    "(filling with NaN)"
+                )
+            padded = np.full((data.shape[0], expected_channels), np.nan)
+            padded[:, :width] = data
+            data = padded
+
+        if stream.device_origin_ns is None:
+            stream.device_origin_ns = int(pkt["device_time_ns"])
+        times.append((t_ns - stream.device_origin_ns) / 1e9)
+        rows.append(data)
+
+    if not times:
+        return np.empty((0, 1 + expected_channels))
+    return np.column_stack((np.concatenate(times), np.concatenate(rows)))
 
 
 def _decode_with_channel_padding(
@@ -298,6 +397,11 @@ def _decode_with_channel_padding(
     Tuple[np.ndarray, SensorStream]
         Decoded data array (timestamps + channels) and updated stream object
     """
+    if stream.timestamps == "device" and not stream.device_fallback:
+        array = _decode_device_time(sensor_type, pkt_list, stream, verbose)
+        if array is not None:
+            return array, stream
+
     expected_channels = stream.outlet.n_channels
 
     # Separate packets by channel count
@@ -396,6 +500,7 @@ async def _stream_async(
     streams: Optional[Dict[str, SensorStream]] = None,
     status: Optional[StatusWriter] = None,
     adapter: Optional[str] = None,
+    timestamps: str = "legacy",
 ):
     """Asynchronous context for BLE connection and LSL streaming.
 
@@ -415,6 +520,10 @@ async def _stream_async(
         BlueZ adapter selection (see OpenMuse.adapter): comma-separated
         MACs and/or hciN names, resolved at each call. None or empty uses
         the BlueZ default adapter.
+    timestamps : str
+        "legacy" (default) or "device": how each sample's device time is
+        made before the clock model maps it to LSL time (see
+        _decode_device_time).
 
     Raises
     ------
@@ -562,6 +671,7 @@ async def _stream_async(
                         client.name,
                         address,
                         clock_model,
+                        timestamps,
                     )
 
         # Decode & Make Timestamps (Relative Device Time)
@@ -704,6 +814,7 @@ async def _stream_async_with_reconnect(
     reconnect_delay: float = 3.0,
     status: Optional[StatusWriter] = None,
     adapter: Optional[str] = None,
+    timestamps: str = "legacy",
 ):
     """Run _stream_async once, or retry across BLE link losses if enabled.
 
@@ -741,6 +852,7 @@ async def _stream_async_with_reconnect(
                 sensors,
                 status=status,
                 adapter=adapter,
+                timestamps=timestamps,
             )
             if status is not None:
                 status.update(state="stopped", connected=False)
@@ -783,6 +895,7 @@ async def _stream_async_with_reconnect(
                 streams=streams,
                 status=status,
                 adapter=adapter,
+                timestamps=timestamps,
             )
             # Clean end: duration elapsed (or caller cancelled). Never retry.
             if status is not None:
@@ -845,6 +958,7 @@ def stream(
     status_file: Optional[str] = None,
     status_interval: float = 5.0,
     adapter: Optional[str] = None,
+    timestamps: str = "legacy",
 ) -> None:
     """
     Stream decoded EEG and accelerometer/gyroscope data over LSL.
@@ -864,7 +978,17 @@ def stream(
         Linux/BlueZ only: comma-separated controller MACs and/or hciN names;
         the first one present is used (see OpenMuse.adapter). None or empty
         uses the BlueZ default adapter.
+    timestamps : str
+        "legacy" (default): sample times counted from the stream start at the
+        nominal rate, so BLE gaps are closed up. "device" (new firmware
+        only): sample times from the headband's per-subpacket clock stamps,
+        so lost subpackets leave a gap of the right length and samples are
+        spaced at the tracked true rate. Streams without device stamps (old
+        firmware) fall back to "legacy" with a warning. Either way the clock
+        model then maps device time to LSL time.
     """
+    if timestamps not in ("legacy", "device"):
+        raise ValueError(f"timestamps must be 'legacy' or 'device', got {timestamps!r}")
     configure_lsl_api_cfg()
 
     addresses = [address] if isinstance(address, str) else address
@@ -945,6 +1069,7 @@ def stream(
                     reconnect_delay=reconnect_delay,
                     status=status_writer,
                     adapter=adapter,
+                    timestamps=timestamps,
                 )
             )
 
