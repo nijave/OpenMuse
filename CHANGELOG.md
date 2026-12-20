@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Device Clock Fields**: `parse_message` subpackets now carry `pkt_counter` (16-bit packet counter, header bytes 1–2), `pkt_coarse` (48-bit device clock, bytes 3–8), `subpkt_index` for the first subpacket of each packet too (header byte 10), `subpkt_fine` (signed 24-bit time offset) and `device_time_ns` (`pkt_coarse * 2**28 + subpkt_fine * 100`, the device time of the subpacket's last sample in ns). New-firmware recordings (`0x88` status packets) confirm these units; old firmware (`0x98`) counts `pkt_coarse` in milliseconds, so `device_time_ns` is `None` there. Existing fields (`pkt_index`, `pkt_time`, `pkt_time_raw`, `pkt_unknown1/2`, `subpkt_unknown`), `make_timestamps` and `decode_rawdata` output stay the same; the docs now describe `pkt_time`/`pkt_time_raw` as a legacy reading of the header, not a 256 kHz clock.
+
 ### Changed
 - **DRL/REF Scale Corrected to Vendor Conversion**: DRL/REF values (TAG 0x53) are now decoded with the vendor's scale from libmuse 8.0.9 instead of the provisional EEG scale. Each 16-bit word is read as an unsigned 14-bit count and multiplied by 2.9e6/16383 (≈177.0 µV per count, spanning 0–2.9 V), making the values about 2000× larger than before and resting values ≈1.45e6 µV (the front end's mid-supply bias). Recordings store raw packets, so re-decoding existing recordings yields the new values.
 

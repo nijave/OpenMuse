@@ -12,16 +12,53 @@ followed by a data section containing multiple DATA SUBPACKETS:
 
 MESSAGE (BLE transmission with timestamp)
   └─ PACKET (14-byte header + data section)
-       ├─ First Subpacket: Raw sensor data (no TAG, no header)
+       ├─ Header bytes 0-8: [length (1)][pkt_counter (2)][pkt_coarse (6)]
+       ├─ Header bytes 9-13: the first subpacket's own 5-byte header
+       │    [TAG (1)][subpkt_index (1)][subpkt_fine (3)]; its data has no
+       │    further header and starts the data section
        └─ Additional Subpackets: [TAG (1 byte)][Header (4 bytes)][Data (variable)]
             ├─ TAG: Sensor type identifier (e.g., 0x47=ACCGYRO, 0x12=EEG8)
-            ├─ subpkt_index: Per-sensor-type sequence counter (0-255, wraps)
-            ├─ Unknown bytes: 3 metadata bytes (purpose unknown)
+            ├─ subpkt_index: Per-TAG sequence counter (0-255, wraps), consecutive
+            │    across the first and the additional subpackets
+            ├─ subpkt_fine: signed 24-bit little-endian time offset from the
+            │    packet's coarse clock (the bytes kept as subpkt_unknown)
             └─ Sensor data: Variable length depending on sensor type
 
-Timestamp Calculation & Device Timing:
----------------------------------------
-Device timestamps (pkt_time) are derived from a 256 kHz hardware clock with 3.906 µs resolution.
+Device clock (pkt_counter, pkt_coarse, subpkt_fine, device_time_ns):
+--------------------------------------------------------------------
+Checked against every fixture in tests/test_data and an overnight recording.
+
+- pkt_counter (bytes 1-2, uint16 LE) counts packets and wraps at 65536. In
+  every fixture it steps by exactly +1 between packets; gaps are lost packets.
+- pkt_coarse (bytes 3-8, uint48 LE) is a device clock. Its unit depends on the
+  firmware generation:
+    * New firmware (0x88 status packets; data_new_firmware*.txt,
+      test_device2.txt): units of 2**28 ns (0.268435456 s). It advances
+      3.7254 ticks per host second, and stays within 0.4 s of host time when
+      the headband clock is set (test_device2.txt). In data_new_firmware.txt
+      the clock is about 408 days behind the host, but runs at the same rate.
+      subpkt_fine is in units of 100 ns, and
+      device_time_ns = pkt_coarse * 2**28 + subpkt_fine * 100 is the time of
+      the subpacket's last sample (ns, on the device clock). Consecutive EEG
+      subpackets in one packet are always exactly one subpacket period apart
+      (n_samples / 256 s); across packets about 9 in 10 are.
+    * Old firmware (0x98 status packets; the data_p*.txt and other 2025
+      fixtures): pkt_coarse counts milliseconds (about 1000 ticks per host
+      second), and subpkt_fine does not step by the subpacket period in any
+      unit tried. device_time_ns is None for these packets. The two
+      generations are told apart by the size of pkt_coarse: a millisecond
+      count of any date after 2004 is at least 2**40, while 2**40 ticks of
+      2**28 ns is far in the future (DEVICE_COARSE_MS_MIN).
+
+Legacy fields: pkt_index (byte 1 only), pkt_time_raw (bytes 2-5 as one uint32)
+and pkt_time (pkt_time_raw / 256 kHz) come from an earlier reading of the
+header that straddles the counter and the clock. They are kept unchanged for
+compatibility because make_timestamps orders subpackets with them, but they
+are not a 256 kHz clock. pkt_unknown1, pkt_unknown2 and subpkt_unknown are
+the raw bytes of pkt_coarse and subpkt_fine, also kept unchanged.
+
+Timestamp Calculation (make_timestamps, legacy):
+------------------------------------------------
 Multiple packets often share identical pkt_time values (~99% of packets are in duplicate groups).
 
 Timestamp generation per message:
@@ -53,7 +90,15 @@ import pandas as pd
 # Protocol constants
 PACKET_HEADER_SIZE = 14  # Size of packet header in bytes
 SUBPACKET_HEADER_SIZE = 5  # Size of subpacket header (TAG + 4 bytes)
-DEVICE_CLOCK_HZ = 256000.0  # Device clock frequency: 256 kHz
+# Divisor for the legacy pkt_time field (pkt_time_raw / DEVICE_CLOCK_HZ). Not a
+# real device clock: pkt_time_raw straddles the packet counter and the clock.
+DEVICE_CLOCK_HZ = 256000.0
+# Device clock units (new firmware; see the module docstring).
+DEVICE_COARSE_UNIT_NS = 1 << 28  # pkt_coarse tick: 2**28 ns = 0.268435456 s
+DEVICE_FINE_UNIT_NS = 100  # subpkt_fine tick: 100 ns
+# Old firmware counts pkt_coarse in milliseconds; such values are at least this
+# large (any date after 2004), and device_time_ns is left as None for them.
+DEVICE_COARSE_MS_MIN = 1 << 40
 
 # Sensor configuration mapping
 # Maps TAG byte to sensor type, channels, samples, sampling rate, and data length
@@ -290,6 +335,8 @@ def parse_message(message: str) -> Dict[str, List[Dict]]:
                 decoded.update(
                     {
                         "pkt_index": pkt["pkt_index"],
+                        "pkt_counter": pkt["pkt_counter"],
+                        "pkt_coarse": pkt["pkt_coarse"],
                         "pkt_time": pkt["pkt_time"],
                         "pkt_time_raw": pkt["pkt_time_raw"],
                         "message_time": pkt["message_time"],
@@ -352,24 +399,28 @@ def _parse_packets(payload: bytes, message_time: datetime, uuid: str) -> List[Di
         pkt_bytes = payload[offset : offset + pkt_len]
 
         # Parse packet header (PACKET_HEADER_SIZE bytes)
+        pkt_counter = pkt_bytes[1] | (pkt_bytes[2] << 8)  # uint16 LE
+        pkt_coarse = int.from_bytes(pkt_bytes[3:9], "little")  # uint48 LE
+        # Legacy fields, kept unchanged for compatibility (see module docstring):
+        # pkt_time_raw straddles the counter's high byte and the clock.
         pkt_index = pkt_bytes[1]
         pkt_time_raw = struct.unpack_from("<I", pkt_bytes, 2)[0]
-        pkt_time = (
-            pkt_time_raw / DEVICE_CLOCK_HZ
-        )  # Convert device clock ticks to seconds
+        pkt_time = pkt_time_raw / DEVICE_CLOCK_HZ
         pkt_unknown1 = pkt_bytes[6:9]
+        # Bytes 9-13 are the first subpacket's header: TAG, index, fine time.
         pkt_id = pkt_bytes[9]
+        first_subpkt_index = pkt_bytes[10]
+        first_subpkt_fine = _signed24(pkt_bytes[11:14])
         pkt_unknown2 = pkt_bytes[10:13]
-        byte_13 = pkt_bytes[13]
 
         # Decode pkt_id to get sensor type
         pkt_config = SENSORS.get(pkt_id)
         pkt_type = pkt_config["type"] if pkt_config else None
 
         # Validate packet
-        # Note: byte_13 is NOT always 0 in newer firmware versions.
-        # It appears to be a sequence counter or metadata field.
-        # Removed byte_13 == 0 check for compatibility with new firmware.
+        # Byte 13 is the high byte of the first subpacket's signed fine time,
+        # so it is not always 0: old firmware keeps that offset small (byte
+        # 13 was 0 in every old-firmware fixture), new firmware does not.
         pkt_valid = (
             pkt_type is not None
             and pkt_len == len(pkt_bytes)
@@ -387,6 +438,10 @@ def _parse_packets(payload: bytes, message_time: datetime, uuid: str) -> List[Di
             {
                 "pkt_len": pkt_len,
                 "pkt_index": pkt_index,
+                "pkt_counter": pkt_counter,
+                "pkt_coarse": pkt_coarse,
+                "first_subpkt_index": first_subpkt_index,
+                "first_subpkt_fine": first_subpkt_fine,
                 "pkt_time": pkt_time,
                 "pkt_time_raw": pkt_time_raw,
                 "pkt_unknown1": pkt_unknown1,
@@ -405,12 +460,30 @@ def _parse_packets(payload: bytes, message_time: datetime, uuid: str) -> List[Di
     return packets
 
 
+def _signed24(b: bytes) -> int:
+    """Decode 3 bytes as a signed 24-bit little-endian integer."""
+    return int.from_bytes(b, "little", signed=True)
+
+
+def _device_time_ns(pkt_coarse: int, subpkt_fine: int) -> Optional[int]:
+    """
+    Device clock stamp of a subpacket's last sample, in ns (Python int).
+
+    pkt_coarse * 2**28 ns + subpkt_fine * 100 ns. Returns None for old
+    firmware, whose pkt_coarse counts milliseconds (see module docstring).
+    """
+    if pkt_coarse >= DEVICE_COARSE_MS_MIN:
+        return None
+    return pkt_coarse * DEVICE_COARSE_UNIT_NS + subpkt_fine * DEVICE_FINE_UNIT_NS
+
+
 def _parse_data_subpackets(pkt: Dict) -> List[Dict]:
     """
     Parse all data subpackets within a packet's data section.
 
     The packet data section contains:
-    1. Primary data (sensor type matching pkt_type, NO TAG, NO 4-byte header, just raw data)
+    1. Primary data (sensor type matching pkt_type, NO TAG, NO 4-byte header, just
+       raw data; its TAG, index and fine time are packet header bytes 9-13)
     2. Additional subpackets (each with [TAG][4-byte header][data])
 
     Returns list of subpacket dicts with raw bytes and metadata.
@@ -426,13 +499,18 @@ def _parse_data_subpackets(pkt: Dict) -> List[Dict]:
     if len(pkt_data) < first_data_len:
         return subpackets
 
-    # The primary subpacket has no additional TAG or header.
+    # The primary subpacket has no header in the data section; its header is
+    # packet header bytes 9-13. subpkt_unknown stays None for it, as before.
+    pkt_coarse = pkt["pkt_coarse"]
+    first_fine = pkt["first_subpkt_fine"]
     subpackets.append(
         {
             "sensor_type": pkt["pkt_type"],
             "tag_byte": pkt["pkt_id"],
-            "subpkt_index": None,
+            "subpkt_index": pkt["first_subpkt_index"],
             "subpkt_unknown": None,
+            "subpkt_fine": first_fine,
+            "device_time_ns": _device_time_ns(pkt_coarse, first_fine),
             "data_bytes": pkt_data[:first_data_len],
         }
     )
@@ -454,7 +532,9 @@ def _parse_data_subpackets(pkt: Dict) -> List[Dict]:
 
         # Parse 4-byte subpacket header
         subpkt_index = pkt_data[offset + 1]
+        # Raw bytes of the signed 24-bit fine time (legacy name kept).
         subpkt_unknown = pkt_data[offset + 2 : offset + SUBPACKET_HEADER_SIZE]
+        subpkt_fine = _signed24(subpkt_unknown)
 
         # Get data length from SENSORS config
         data_len = SENSORS[tag_byte].get("data_len", 0)
@@ -478,6 +558,8 @@ def _parse_data_subpackets(pkt: Dict) -> List[Dict]:
                 "tag_byte": tag_byte,
                 "subpkt_index": subpkt_index,
                 "subpkt_unknown": subpkt_unknown,
+                "subpkt_fine": subpkt_fine,
+                "device_time_ns": _device_time_ns(pkt_coarse, subpkt_fine),
                 "data_bytes": data_bytes,
             }
         )
@@ -494,8 +576,11 @@ def _decode_subpacket_data(subpkt: Dict) -> Optional[Dict]:
 
     Returns dict with:
         - data: np.ndarray with decoded values (no timestamps)
-        - subpkt_index: index value (None for first subpacket)
-        - subpkt_unknown: metadata bytes (None for first subpacket)
+        - subpkt_index: per-TAG index value (set for the first subpacket too)
+        - subpkt_unknown: raw fine-time bytes (None for first subpacket)
+        - subpkt_fine: signed fine time offset from pkt_coarse
+        - device_time_ns: device stamp of the last sample in ns, or None
+          (old firmware)
         - sensor_type: type string
         - n_channels: number of channels
         - n_samples: number of samples
@@ -540,6 +625,8 @@ def _decode_subpacket_data(subpkt: Dict) -> Optional[Dict]:
         "tag_byte": tag_byte,  # Include tag_byte for timestamp calculation
         "subpkt_index": subpkt["subpkt_index"],
         "subpkt_unknown": subpkt["subpkt_unknown"],
+        "subpkt_fine": subpkt["subpkt_fine"],
+        "device_time_ns": subpkt["device_time_ns"],
         "data": data,
         "n_channels": n_channels,
         "n_samples": n_samples,
@@ -805,6 +892,23 @@ def _decode_optics_data(data_bytes: bytes, n_channels: int) -> Optional[np.ndarr
 # ============================================================================
 
 
+def _legacy_sort_index(s: Dict) -> int:
+    """
+    Within-packet sort key of make_timestamps: -1 for a packet's first subpacket.
+
+    The first subpacket used to have subpkt_index None and so sorted first.
+    It now carries its real index, which can be 255 while later subpackets of
+    the same packet have wrapped to 0, so sorting on it would reorder them and
+    change timestamps. The first subpacket is still the one whose
+    subpkt_unknown is None.
+    """
+    if s["subpkt_index"] is None or (
+        "subpkt_unknown" in s and s["subpkt_unknown"] is None
+    ):
+        return -1
+    return s["subpkt_index"]
+
+
 def make_timestamps(
     subpackets: List[Dict],
     base_time: Optional[float] = None,
@@ -874,7 +978,7 @@ def make_timestamps(
         key=lambda s: (
             s.get("pkt_time_raw", 0),
             s["pkt_index"],
-            s["subpkt_index"] if s["subpkt_index"] is not None else -1,
+            _legacy_sort_index(s),
         ),
     )
 
