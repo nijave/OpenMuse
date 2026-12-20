@@ -59,6 +59,15 @@ the raw bytes of pkt_coarse and subpkt_fine, also kept unchanged.
 
 Timestamp Calculation (make_timestamps, legacy):
 ------------------------------------------------
+This is the default of decode_rawdata (timestamps="legacy") and of the live
+stream. It counts samples from the stream start at the nominal rate, so lost
+subpackets and BLE gaps leave no gap, and long runs drift from the device
+clock when the true rate differs from nominal. For new firmware,
+decode_rawdata(timestamps="device") uses make_device_timestamps instead:
+sample times from the device stamps, fitted run by run
+(OpenMuse.device_timing), with gaps kept. The description below is of the
+legacy method.
+
 Multiple packets often share identical pkt_time values (~99% of packets are in duplicate groups).
 
 Timestamp generation per message:
@@ -909,6 +918,55 @@ def _legacy_sort_index(s: Dict) -> int:
     return s["subpkt_index"]
 
 
+def _vote_stream_width(subpackets: List[Dict], default_n_samples: int) -> int:
+    """
+    Channel count of a stream that may mix subpacket widths.
+
+    The stream width is the width carrying the most samples across all
+    subpackets (ties go to the wider width), NOT the first subpacket's
+    width: a preset switch mid-recording can mix EEG4 (0x11) and EEG8
+    (0x12) subpackets into one EEG stream (likewise Optics4/8/16), and
+    taking the first subpacket's width would crash the row assignment.
+    Subpackets with data.ndim != 2 are malformed and cannot vote.
+    """
+    width_votes = {}
+    for subpkt in subpackets:
+        data = subpkt["data"]
+        if data.ndim != 2:
+            continue
+        votes = width_votes.get(data.shape[1], 0)
+        width_votes[data.shape[1]] = votes + subpkt.get("n_samples", default_n_samples)
+    if width_votes:
+        return max(width_votes, key=lambda w: (width_votes[w], w))
+    return 1
+
+
+def _fit_stream_width(
+    data: np.ndarray, n_samples: int, stream_width: int, stream_sensor_type
+) -> tuple:
+    """
+    Bring one subpacket's data to the stream width: (data or None, padded).
+
+    Mixed-width tolerance: never raise on a shape mismatch. A malformed
+    (non-2D) or width-mismatched subpacket that cannot be padded gives None
+    (the caller drops and counts it). A narrower EEG subpacket is NaN-padded:
+    real values in the leading channels, NaN for the absent higher-numbered
+    channels. EEG4's channels 0-3 (TP9/AF7/AF8/TP10) are a true prefix of
+    EEG8's; Optics4 is a different sensor selection, not the first four
+    channels of Optics16, so optics are never padded.
+    """
+    if data.ndim != 2:
+        return None, False
+    width = data.shape[1]
+    if width == stream_width:
+        return data, False
+    if stream_sensor_type == "EEG" and width < stream_width:
+        padded = np.full((n_samples, stream_width), np.nan, dtype=np.float32)
+        padded[:, :width] = data
+        return padded, True
+    return None, False
+
+
 def make_timestamps(
     subpackets: List[Dict],
     base_time: Optional[float] = None,
@@ -1000,25 +1058,7 @@ def make_timestamps(
             if subpkt["data"].ndim == 1:
                 subpkt["data"] = subpkt["data"].reshape(-1, 1)
 
-        # The stream width is the width carrying the most samples across all
-        # subpackets (ties go to the wider width), NOT the first subpacket's
-        # width: a preset switch mid-recording can mix EEG4 (0x11) and EEG8
-        # (0x12) subpackets into one EEG stream (likewise Optics4/8/16), and
-        # taking the first subpacket's width would crash the assignment below.
-        # Subpackets with data.ndim != 2 are malformed and cannot vote.
-        width_votes = {}
-        for subpkt in sorted_subpackets:
-            data = subpkt["data"]
-            if data.ndim != 2:
-                continue
-            votes = width_votes.get(data.shape[1], 0)
-            width_votes[data.shape[1]] = votes + subpkt.get(
-                "n_samples", n_samples_per_subpkt
-            )
-        if width_votes:
-            stream_width = max(width_votes, key=lambda w: (width_votes[w], w))
-        else:
-            stream_width = 1
+        stream_width = _vote_stream_width(sorted_subpackets, n_samples_per_subpkt)
 
         # The EEG-only NaN-padding rule is decided by the stream's sensor type,
         # taken from the first subpacket's TAG. EEG4's channels 0-3 (TP9/AF7/
@@ -1110,25 +1150,15 @@ def make_timestamps(
             # Mixed-width tolerance: never raise on a shape mismatch. A
             # malformed (non-2D) or width-mismatched subpacket that cannot be
             # padded is dropped and counted instead of losing the whole stream.
-            if data.ndim != 2:
+            data, padded = _fit_stream_width(
+                data, n_samples, stream_width, stream_sensor_type
+            )
+            if data is None:
                 n_malformed += 1
                 continue
-            width = data.shape[1]
-            if width != stream_width:
-                if stream_sensor_type == "EEG" and width < stream_width:
-                    # NaN-pad the narrow EEG subpacket up to the stream width:
-                    # real values in the leading channels, NaN for the absent
-                    # higher-numbered channels.
-                    padded = np.full(
-                        (n_samples, stream_width), np.nan, dtype=np.float32
-                    )
-                    padded[:, :width] = data
-                    data = padded
-                    n_padded += 1
-                    n_padded_samples += n_samples
-                else:
-                    n_malformed += 1
-                    continue
+            if padded:
+                n_padded += 1
+                n_padded_samples += n_samples
 
             # Copy data and timestamps into pre-allocated arrays
             data_array[row_idx : row_idx + n_samples] = data
@@ -1164,7 +1194,176 @@ def make_timestamps(
         return np.empty((0, 0)), base_time, wrap_offset, last_abs_tick, sample_counter
 
 
-def decode_rawdata(messages: List[str]) -> Dict[str, pd.DataFrame]:
+def make_device_timestamps(subpackets: List[Dict]) -> Optional[tuple]:
+    """
+    Sample times on the device clock for one sensor stream (new firmware).
+
+    The offline counterpart of make_timestamps that keeps gaps: every sample
+    gets a time from the subpackets' device stamps (device_time_ns, the time
+    of each subpacket's last sample), fitted run by run with
+    OpenMuse.device_timing.place_samples. Where subpackets were lost the
+    stream has a gap of the length the device clock measured.
+
+    Steps:
+      1. Order subpackets by device stamp (a stable sort, so ties keep their
+         arrival order). The stamp is monotonic in arrival order in every
+         new-firmware fixture; unlike the 8-bit per-TAG index it does not
+         wrap, so it also orders subpackets across gaps, reconnects and
+         input that is not in arrival order. The per-TAG index is used only
+         to find runs (place_samples compares it modulo 256, so its wrap
+         needs no unwrapping, and a restart after a reconnect ends a run).
+      2. Drop exact repeats: the same TAG, subpkt_index and device stamp.
+      3. Bring every subpacket to the stream width (the same width vote and
+         EEG NaN-padding as make_timestamps; subpackets that cannot be
+         padded are dropped).
+      4. Split into blocks of consecutive subpackets with the same TAG, so
+         that samples per subpacket and the per-TAG index are constant
+         within a block (an EEG4/EEG8 or Optics4/8/16 preset switch starts a
+         new block), and place each block's samples with place_samples.
+         Battery/status subpackets (one sample each) take their stamp as is.
+      5. Drop samples that are not later than every sample before them
+         (place_samples' keep=False: a run that starts before the previous
+         one ended), so times are strictly increasing.
+
+    Parameters:
+    -----------
+    subpackets : List[Dict]
+        Subpackets of one sensor type, as returned by parse_message.
+
+    Returns:
+    --------
+    None if any subpacket has no device stamp (old firmware, whose
+    pkt_coarse counts milliseconds). Otherwise (array, info):
+        array : np.ndarray (n_samples, 1 + n_channels); column 0 is the
+            device clock in seconds since the Unix epoch (float64). This is
+            the headband's clock, not the host's: it is close to UTC only if
+            the headband clock was set (data_new_firmware.txt is about 408
+            days behind).
+        info : dict with n_runs (gap-free runs), run_rate_hz (fitted rate of
+            each run, NaN if too short), duplicates (subpackets dropped as
+            repeats) and out_of_order_samples (samples dropped in step 5).
+    """
+    from .device_timing import place_samples, split_runs
+
+    info = {"n_runs": 0, "run_rate_hz": [], "duplicates": 0, "out_of_order_samples": 0}
+    if len(subpackets) == 0:
+        return np.empty((0, 0)), info
+    if any(s.get("device_time_ns") is None for s in subpackets):
+        return None
+
+    first_tag = subpackets[0].get("tag_byte")
+    config = SENSORS.get(first_tag, {}) if first_tag else {}
+    stream_sensor_type = config.get("type")
+    default_n_samples = config.get("n_samples", 1)
+
+    # 1-2. Order by device stamp, drop exact repeats.
+    stamps = np.array([s["device_time_ns"] for s in subpackets], dtype=np.int64)
+    ordered = []
+    seen = set()
+    for i in np.argsort(stamps, kind="stable"):
+        subpkt = subpackets[i]
+        key = (subpkt.get("tag_byte"), subpkt["subpkt_index"], subpkt["device_time_ns"])
+        if key in seen:
+            info["duplicates"] += 1
+            continue
+        seen.add(key)
+        data = subpkt["data"]
+        if data.ndim == 1:
+            data = data.reshape(-1, 1)
+        ordered.append(
+            {
+                "tag_byte": subpkt.get("tag_byte"),
+                "subpkt_index": subpkt["subpkt_index"],
+                "device_time_ns": subpkt["device_time_ns"],
+                "n_samples": subpkt.get("n_samples", default_n_samples),
+                "data": data,
+            }
+        )
+
+    # 3. Stream width and per-subpacket data.
+    stream_width = _vote_stream_width(ordered, default_n_samples)
+    usable = []
+    n_malformed = n_padded = n_padded_samples = 0
+    for subpkt in ordered:
+        n_samples = subpkt["n_samples"]
+        tag_config = SENSORS.get(subpkt["tag_byte"])
+        data, padded = _fit_stream_width(
+            subpkt["data"], n_samples, stream_width, stream_sensor_type
+        )
+        if (
+            data is None
+            or tag_config is None
+            or data.shape[0] != n_samples
+            or n_samples != tag_config["n_samples"]
+        ):
+            n_malformed += 1
+            continue
+        if padded:
+            n_padded += 1
+            n_padded_samples += n_samples
+        subpkt["data"] = data
+        usable.append(subpkt)
+
+    if n_malformed or n_padded:
+        warnings.warn(
+            f"decode: {n_malformed} malformed subpacket(s) dropped and "
+            f"{n_padded} narrower subpacket(s) NaN-padded while assembling "
+            f"a {stream_width}-channel stream ({n_padded_samples} samples "
+            "recovered).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    if not usable:
+        return np.empty((0, 0)), info
+
+    # 4. Place samples block by block (one TAG per block).
+    times = []
+    tags = [s["tag_byte"] for s in usable]
+    bounds = [0] + [i for i in range(1, len(usable)) if tags[i] != tags[i - 1]]
+    bounds.append(len(usable))
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        block = usable[a:b]
+        tag_config = SENSORS[block[0]["tag_byte"]]
+        n_per = tag_config["n_samples"]
+        stamp_ns = np.array([s["device_time_ns"] for s in block], dtype=np.int64)
+        index = np.array([s["subpkt_index"] for s in block], dtype=np.int64)
+        if tag_config["type"] == "BATTERY":
+            # One sample per subpacket: the stamp is the sample time.
+            times.append(stamp_ns)
+            run = split_runs(stamp_ns, index, 1e9 / tag_config["rate"])
+            info["n_runs"] += int(run[-1]) + 1
+        else:
+            placement = place_samples(stamp_ns, index, n_per, tag_config["rate"])
+            times.append(placement.t_ns)
+            info["n_runs"] += placement.n_runs
+            info["run_rate_hz"].extend(placement.run_rate_hz.tolist())
+
+    t_ns = np.concatenate(times)
+    data = np.concatenate([s["data"] for s in usable]).astype(np.float32, copy=False)
+
+    # 5. Strictly increasing times across runs and blocks.
+    keep = np.ones(len(t_ns), dtype=bool)
+    keep[1:] = t_ns[1:] > np.maximum.accumulate(t_ns)[:-1]
+    info["out_of_order_samples"] = int((~keep).sum())
+    if info["duplicates"] or info["out_of_order_samples"]:
+        warnings.warn(
+            f"decode: device timestamps for {stream_sensor_type}: dropped "
+            f"{info['duplicates']} repeated subpacket(s) and "
+            f"{info['out_of_order_samples']} out-of-order sample(s).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    times_col = (t_ns[keep] / 1e9).reshape(-1, 1)
+    return np.hstack((times_col, data[keep])), info
+
+
+TIMESTAMP_MODES = ("legacy", "device")
+
+
+def decode_rawdata(
+    messages: List[str], timestamps: str = "legacy"
+) -> Dict[str, pd.DataFrame]:
     """
     Parse multiple messages and return organized data as Pandas DataFrames.
 
@@ -1177,6 +1376,20 @@ def decode_rawdata(messages: List[str]) -> Dict[str, pd.DataFrame]:
     -----------
     messages : List[str]
         List of BLE message strings (one per line)
+    timestamps : str
+        How the "time" column is made:
+        - "legacy" (default): make_timestamps. Seconds from the stream's
+          first sample, counted at the nominal rate. Lost subpackets and BLE
+          gaps do not show up as gaps.
+        - "device": make_device_timestamps. Seconds on the headband's own
+          clock (Unix-epoch-like, but device time, not UTC; the headband
+          clock may not be set to wall time), from the per-subpacket device
+          stamps, so gaps keep their real length and each run is spaced at
+          its fitted, true rate. New firmware only: a stream without device
+          stamps (old firmware) falls back to "legacy" with one
+          RuntimeWarning. Each non-empty DataFrame then has
+          attrs["timestamps"] ("device" or "legacy") and, for device time,
+          attrs["n_runs"] (number of gap-free runs).
 
     Returns:
     --------
@@ -1209,11 +1422,35 @@ def decode_rawdata(messages: List[str]) -> Dict[str, pd.DataFrame]:
         for sensor_type, subpacket_list in parsed.items():
             all_subpackets[sensor_type].extend(subpacket_list)
 
+    if timestamps not in TIMESTAMP_MODES:
+        raise ValueError(
+            f"timestamps must be one of {TIMESTAMP_MODES}, got {timestamps!r}"
+        )
+
     # Add global timestamps
     all_arrays = {}
+    attrs = {}
+    fell_back = []
     for sensor_type, subpackets in all_subpackets.items():
+        if timestamps == "device" and subpackets:
+            device = make_device_timestamps(subpackets)
+            if device is not None:
+                all_arrays[sensor_type], info = device
+                attrs[sensor_type] = {"timestamps": "device", "n_runs": info["n_runs"]}
+                continue
+            fell_back.append(sensor_type)
+            attrs[sensor_type] = {"timestamps": "legacy"}
         array, _, _, _, _ = make_timestamps(subpackets)
         all_arrays[sensor_type] = array
+    if fell_back:
+        warnings.warn(
+            "decode: no device clock stamps for "
+            f"{', '.join(fell_back)} (old firmware counts the packet clock in "
+            "milliseconds and its subpacket offsets are not sample stamps); "
+            "these streams use legacy timestamps.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     # Convert to DataFrames
     result = {}
@@ -1246,5 +1483,7 @@ def decode_rawdata(messages: List[str]) -> Dict[str, pd.DataFrame]:
             columns = ["time"] + [f"ch_{i+1}" for i in range(n_cols - 1)]
 
         result[sensor_type] = pd.DataFrame(data_array, columns=columns)
+        if sensor_type in attrs:
+            result[sensor_type].attrs.update(attrs[sensor_type])
 
     return result
